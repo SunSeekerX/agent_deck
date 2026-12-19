@@ -14,6 +14,12 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+const (
+	railTabChats       = 0
+	railTabSchedules   = 1
+	railTabOrchestrate = 2
+)
+
 type headerTitleKey struct {
 	threadID string
 	renaming bool
@@ -53,15 +59,41 @@ func (m *Module) renderChat(p uikit.Palette) {
 			s.MinWidth(0),
 			s.MinHeight(0),
 		).Children(func() {
-			m.renderAlertStrips(p)
-
 			ui.Show(func() bool {
-				m.chatRev.Track()
-				return m.threadID != ""
+				m.railRev.Track()
+				return m.railTab == railTabOrchestrate && m.orchPane() != nil
 			}, func() {
-				m.renderActiveThreadView(p)
+				if orch := m.orchPane(); orch != nil {
+					ui.Show(func() bool {
+						m.railRev.Track()
+						return m.hideHistory
+					}, func() {
+						ui.Row().Key("as_orch_expand_bar").Style(
+							s.Width(s.Fill),
+							s.Padding(6, 12, 0, 12),
+							s.Gap(6),
+							s.Align(s.Center),
+							s.NoShrink(true),
+						).Children(func() {
+							uikit.RenderPillButton(p, "as_orch_expand_rail", uikit.IconSidebar, tr("chat_show"), false, func() {
+								m.hideHistory = false
+								m.railRev.Bump()
+							})
+						})
+					})
+					orch.RenderMain(p)
+				}
 			}, func() {
-				m.renderEmptyStateView(p)
+				m.renderAlertStrips(p)
+
+				ui.Show(func() bool {
+					m.chatRev.Track()
+					return m.threadID != ""
+				}, func() {
+					m.renderActiveThreadView(p)
+				}, func() {
+					m.renderEmptyStateView(p)
+				})
 			})
 		})
 	})
@@ -290,22 +322,58 @@ func teamTasksSignature(tasks []assistant.TeamTask) string {
 	return b.String()
 }
 
+func (m *Module) railTabToChoice(tab int, hasOrch bool) int {
+	if !hasOrch {
+		if tab == railTabSchedules {
+			return 1
+		}
+		return 0
+	}
+	switch tab {
+	case railTabOrchestrate:
+		return 1
+	case railTabSchedules:
+		return 2
+	default:
+		return 0
+	}
+}
+
+func (m *Module) choiceToRailTab(choice int, hasOrch bool) int {
+	if !hasOrch {
+		if choice == 1 {
+			return railTabSchedules
+		}
+		return railTabChats
+	}
+	switch choice {
+	case 1:
+		return railTabOrchestrate
+	case 2:
+		return railTabSchedules
+	default:
+		return railTabChats
+	}
+}
+
 func (m *Module) renderHistoryRail(p uikit.Palette) {
-	railTabSig := ui.NewSignal(m.railTab)
+	hasOrch := m.orchPane() != nil
+	railTabSig := ui.NewSignal(m.railTabToChoice(m.railTab, hasOrch))
 	firstTabSync := true
 	ui.Watch(railTabSig.Get, func(v, _ int) {
 		if firstTabSync {
 			firstTabSync = false
 			return
 		}
-		if m.railTab != v {
-			m.railTab = v
+		nextTab := m.choiceToRailTab(v, m.orchPane() != nil)
+		if m.railTab != nextTab {
+			m.railTab = nextTab
 			m.railRev.Bump()
 		}
 	})
 	ui.Watch(func() int {
 		m.railRev.Track()
-		return m.railTab
+		return m.railTabToChoice(m.railTab, m.orchPane() != nil)
 	}, func(v, _ int) {
 		if railTabSig.Peek() != v {
 			railTabSig.Set(v)
@@ -357,14 +425,38 @@ func (m *Module) renderHistoryRail(p uikit.Palette) {
 			}))
 		})
 
-		// Segmented rail mode switcher: Chat | Schedules (with count when >0).
-		ui.DynamicOn(func() int {
+		// Segmented rail mode switcher: Chat | [Orchestrate] | Schedules (with count badges when >0).
+		ui.DynamicOn(func() string {
 			m.railRev.Track()
-			return len(m.state.Tasks)
-		}, func(taskCount int) {
+			orch := m.orchPane()
+			if orch == nil {
+				return fmt.Sprintf("2|%d", len(m.state.Tasks))
+			}
+			return fmt.Sprintf("3|%d|%d", orch.AttentionBadgeCount(), len(m.state.Tasks))
+		}, func(_ string) {
+			orch := m.orchPane()
 			schedLabel := tr("drawer_schedules")
-			if taskCount > 0 {
-				schedLabel = fmt.Sprintf("%s (%d)", tr("drawer_schedules"), taskCount)
+			if len(m.state.Tasks) > 0 {
+				schedLabel = fmt.Sprintf("%s (%d)", tr("drawer_schedules"), len(m.state.Tasks))
+			}
+			if orch != nil {
+				orchLabel := i18n.T("t_rl_tab_orchestrate")
+				if attn := orch.AttentionBadgeCount(); attn > 0 {
+					orchLabel = fmt.Sprintf("%s (%d)", orchLabel, attn)
+				}
+				seg := uikit.RenderSegmented(p, railTabSig, tr("chat"), orchLabel, schedLabel)
+				seg.Key("as_rail_tabs").Style(s.Width(s.Fill), s.NoShrink(true))
+				for idx, lbl := range []string{tr("chat"), i18n.T("t_rl_tab_orchestrate"), tr("drawer_schedules")} {
+					seg.Choice(idx).Label(lbl).Style(
+						s.Grow(1),
+						s.MinWidth(0),
+						s.Justify(s.Center),
+						s.MinHeight(24),
+						s.Padding(3, 4),
+						s.FontSize(p.FS(11)),
+					)
+				}
+				return
 			}
 			seg := uikit.RenderSegmented(p, railTabSig, tr("chat"), schedLabel)
 			seg.Key("as_rail_tabs").Style(s.Width(s.Fill), s.NoShrink(true))
@@ -386,14 +478,23 @@ func (m *Module) renderHistoryRail(p uikit.Palette) {
 			)
 		})
 
-		// Rail body: Chat history tab OR compact Schedules manager tab.
+		// Rail body: Chat history tab | Orchestration inbox tab | compact Schedules manager tab.
 		ui.Show(func() bool {
 			m.railRev.Track()
-			return m.railTab == 0
+			return m.railTab == railTabChats
 		}, func() {
 			m.renderRailChatsTab(p)
 		}, func() {
-			m.renderRailSchedulesTab(p)
+			ui.Show(func() bool {
+				m.railRev.Track()
+				return m.railTab == railTabOrchestrate && m.orchPane() != nil
+			}, func() {
+				if orch := m.orchPane(); orch != nil {
+					orch.RenderRail(p)
+				}
+			}, func() {
+				m.renderRailSchedulesTab(p)
+			})
 		})
 
 		// Rail footer (1px top divider): compact 2-button row — Settings & Model Service.

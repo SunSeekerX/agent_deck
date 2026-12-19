@@ -702,6 +702,7 @@ func (a *Module) renderSSHHostModal(p uikit.Palette) {
 						h := newSSHHash64()
 						h.writeString(string(m.Protocol))
 						h.writeBool(m.Testing)
+						h.writeBool(a.privacyMask())
 						h.writeInt(m.TestSeq)
 						if m.TestResult != nil {
 							h.writeBool(true)
@@ -1731,7 +1732,11 @@ func (a *Module) renderSSHConnTestResultBanner(p uikit.Palette, m *sshHostModalS
 
 		if r.Error != "" {
 
-			ui.Text(r.Error).Style(style.FontSize(p.FS(11)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.Text)).Direction(ui.LeftToRight)
+			msg := r.Error
+			if a.privacyMask() && r.HostKeyMismatchAddr != "" {
+				msg = a.formatHostKeyDisplay("", r.HostKeyMismatchAddr) + " · " + i18n.T("t_ssh_hostkey_changed_modal_title")
+			}
+			ui.Text(msg).Style(style.FontSize(p.FS(11)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.Text)).Direction(ui.LeftToRight)
 		}
 
 		if r.Hint != "" {

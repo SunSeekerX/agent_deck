@@ -620,3 +620,32 @@ IDE 扩展按 IDE 与 Profile 分别列出并显式单选卸载；其他 Profile
    - 补全/悬停/格式化等全部查询经文档同步队列串行执行；保存回调若检测到保存发起后用户继续编辑则跳过旧正文 `DidChange` 防回退；语言服务关闭/崩溃/重启经 `SetClientClosedHandler` 自动归零 `LSPDocVersion`；`F2` 重命名按弹窗打开瞬间快照的 `ExpectedBufVers` 校验；补全后处理在单字过滤输入期间保留 `pendingComp`、忽略手打/歧义重复候选并通过 `InsertSnippet` 保留原生占位符跳转；`Ctrl+.` 严格按范围重叠筛选诊断；WSL 路径键在 Windows 下保持大小写敏感；自定义参数解析保护 Windows 反斜杠路径；扩展安装先采样 `ctx.Err()` 再 `cancel()` 防止安装失败误判为取消；主线程改用 15s TTL 缓存 `RunningClientForFileCached` 零 `os.Stat`，F12/引用/悬停后台仅消费不可变快照杜绝竞态。
 4. **独立浮窗响应式监听、延时拖放分屏与 Vim 文本对象精确边界**：
    - 独立浮窗 `ui.Watch` 订阅响应式 `State.Version()`（替代非响应式 `Buffer.Version()`）实时驱动诊断/LSP/自动保存/草稿防抖，并接入窗口与编辑器失焦自动保存；系统拖放分屏移除 500ms 过期窗使右侧悬停停留后松开仍稳定分屏；Vim Visual 文本对象（如 `viw`）末光标收敛至最后一个字符首字节，避免 `viwd`/`viwy` 误吃尾部空格或标点。
+
+
+## 2026-12-19（北京时间）对话模式「对话 | 编排 | 定时」三段切换与跨环境纯 Go AGY×Codex 闭环决策（用户 3 项选择器确认）
+
+基于对 `ref_github/` 16 款热门开源多 Agent 编排器（T3 Code、Orca、Multica、Agent Orchestrator、cmux、Codeg、Paperclip、OpenChamber 等）的源码剖析以及本地 1,646 条 AGY 对话 / 68 份 Codex 独立审查实证分析，经用户拍板确立以下实现边界：
+
+1. **「对话」模式原样保留，左轨顶部三段切换**：
+   - 顶栏保持 `控制台 | 工作台 | 对话` 三态不变，零新增顶栏、零高度损耗。
+   - 复用 [modules/assistant/ui/chat.go](app/internal/modules/assistant/ui/chat.go) 左轨既有 `uikit.RenderSegmented` 槽位扩展为 **`对话 | 编排 | 定时`**；「对话」原样保留现有轻量内置助手，「编排」通过 `L1 core/host.OrchestrationPanePort` 挂载独立垂直积木 `modules/review_loop`（保持零水平模块依赖与可删性检验）。
+2. **跨系统与多 WSL 环境一等公民（Windows + 多 WSL 发行版）**：
+   - 规划/开发引擎（AGY）与独立审查引擎（Codex）各自绑定独立的 `envscan.Environment`（支持本机 Windows 与任意已注册 WSL 发行版如 `Ubuntu-22.04`/`Ubuntu-24.04` 混搭），通过 `envscan.TranslatePathForEnv` 统一完成 Windows 盘符、`/mnt/<drive>` 与 `\\wsl.localhost\<distro>` 三向路径换算与同 Worktree 共享。
+3. **一步到位纯 Go 双向 JSON-RPC 结构化驱动（`L2 internal/drivers/agentrpc/`）**：
+   - 零外部依赖实现 `agy acp --stdio`（`fs.writeTextFile=false`、`elicitation.form` 原生选择器表单、`/cmd` 插入 `/\u2060` 防误触、`AGY_CLI_DISABLE_AUTO_UPDATE=true`、`AGY_LLM_GATEWAY_*` 网关透传、Trajectory 静默 429 诊断与 16k 预算热交接）与 `codex app-server --listen stdio://`（Windows 强制单会话独立 `KILL_ON_JOB_CLOSE` Job Object、`excludeTurns:true`、`project_doc_max_bytes:4MiB`、`outputSchema` 结构化审查 JSON、`turn/steer`、`thread/resume` 跨轮复审）；严禁高频冷启 `agy` 探活。
+4. **半自动门禁 + 单任务 3 轮上限自动乒乓闭环**：
+   - 配套 `L2 drivers/git` 隐藏 Ref Turn Checkpoint（`refs/agent_deck/checkpoints/` + 独立临时 `GIT_INDEX_FILE`）、相对 `baseRef` 纯净 Diff、`worktree_fingerprint` 防漂移校验与两阶段安全合并。
+   - AGY 完工后亮起高优「待审查」徽标支持一键起审；单任务可开启「自动审查修复乒乓（硬上限 3 轮，超限或 `disputed` 立即升级人工）」，右侧可折叠滑出 `editor.DiffSplit` + P0/P1/P2 Findings 勾选卡片与人类 Diff Notes 一键回灌 AGY。
+
+
+## 2026-12-19（北京时间）对话历史阅读器默认「对话主线 + 轮间轻折叠胶囊」与工具配对决策（用户选择器确认）
+
+1. **默认对话主线视图 + 虚拟化轮间折叠胶囊（`core/model/sessions.go` + `modules/sessions/{reader_view,helpers,parser_codex,parser_opencode}.go` + `ui/view.go`）**：
+   - 详情阅读器顶栏接入紧凑 `uikit.RenderSegmented` 两档切换 **`对话`（默认） | `完整`**，经域配置节 `[modules.sessions].reader_view_mode` 持久化记忆（跨会话与重启保持），并自动保持近似阅读滚动锚点。
+   - 默认「对话」视图突出用户输入（含 Claude Code `Role:"user"` 斜杠命令 `BlockEvent`）、Agent 文本回复与关键异常/中断事件，将工具调用、工具输出、文件 Diff、思考过程、系统/工具纯文本与常规系统事件按时间线聚合为单行低对比轮间折叠胶囊；胶囊采用首个过程块原始坐标 `pg-<rawMsg>-<rawBlk>` 作为稳定 ID，活跃会话尾部追加新工具步骤时不自动收起；点击展开后将其内部过程块直接拍平为外层 `ui.List` 独立虚拟化行（`ReaderRowProcessBlock`），200+ 长工具链按视口按需挂载。
+   - 用户确认仅统计成功的工具修改和独立变更记录。待执行、未知、失败或取消的调用保留次数，排除其计划修改的文件和行数。路径从结构化文件清单或单文件路径取得。旧详情缓存按需从源记录重建，禁止从文件名后缀、正文或截断预览推断文件数量。
+   - 多文件补丁逐条显示可复制的真实路径，每页最多 6 条，搜索文件名时直接展示命中路径。切换视图时优先定位对应消息或已展开的过程行，折叠时定位到组头。
+2. **按轮次归并工具输出**
+   - 同轮同 `CallID` 的结果分片均归到最近的前置调用，真实用户输入隔断旧调用，注入上下文不切断配对。无 ID 的调用仅与同条消息内紧邻的无 ID 结果配对，孤立输出保留。
+3. **搜索自动临时放行、安全边界与展开状态隔离**：
+   - 「对话」模式下会话内搜索命中已隐藏的工具调用、输出（含 `Role:"tool"` 纯文本）、思考（支持仅含长 `Summary` 无 `Text` 的 Codex 思考块多行展开）或系统事件时，自动临时放行并展开对应命中块且标注来源；`Redacted: true` 思考块在检索与渲染双层严格禁止匹配或展开其受保护载荷；搜索临时展开态与常规视图 `expandedBlocks` 彻底隔离（常规键绑定原始 `(rawMsgIdx, rawBlkIdx)` 坐标），清空搜索后零串位还原；Turn 大纲跳转经 `ReaderTimeline.RowIndexForRawMessage` 精准映射。

@@ -982,7 +982,7 @@ func (s *Store) SessionsNeedingBodyIndexForMode(limit int, sinceUnixMs int64, ex
 // --- 三级会话详情缓存：Otter v2 -> FastCache -> Pebble v2 (zstd) -> 磁盘解析 ---
 
 func detailCacheKey(meta SessionMeta) string {
-	return fmt.Sprintf("%s@%d:%d:usage_v2:meta_v%d", meta.Key, meta.SourceMtime, meta.SourceSize, requiredSessionMetaVersion(meta.AgentID))
+	return fmt.Sprintf("%s@%d:%d:usage_v2:meta_v%d:files_v1", meta.Key, meta.SourceMtime, meta.SourceSize, requiredSessionMetaVersion(meta.AgentID))
 }
 
 // LoadDetailCached 优先命中 Otter v2 / FastCache / Pebble zstd 缓存，未命中时再从磁盘解析并回填三级缓存

@@ -2,14 +2,104 @@ package ui
 
 import (
 	"context"
+	"errors"
 
 	"agent_deck/internal/core/host"
 	"agent_deck/internal/core/storage"
 	"agent_deck/internal/core/uikit"
 	"agent_deck/internal/kit/uistore"
+	mcpserver "agent_deck/internal/modules/mcp_server"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
+
+var (
+	_ mcpserver.ReviewLoopBridge = (*reviewLoopMCPBridge)(nil)
+	errReviewLoopUnavailable     = errors.New("AgentDeck orchestration workflow service is unavailable")
+)
+
+// reviewLoopMCPBridge dynamically resolves host.ReviewLoopMCPPort from HostContext.Services()
+// on each MCP tool call so module Init() ordering never prevents workflow tools from working.
+type reviewLoopMCPBridge struct {
+	host host.HostContext
+}
+
+func (b *reviewLoopMCPBridge) port() (host.ReviewLoopMCPPort, error) {
+	if b == nil || b.host == nil {
+		return nil, errReviewLoopUnavailable
+	}
+	p, ok := host.LookupService[host.ReviewLoopMCPPort](b.host.Services())
+	if !ok || p == nil {
+		return nil, errReviewLoopUnavailable
+	}
+	return p, nil
+}
+
+func (b *reviewLoopMCPBridge) MCPListTasks(ctx context.Context) (any, error) {
+	p, err := b.port()
+	if err != nil {
+		return nil, err
+	}
+	return p.MCPListTasks(ctx)
+}
+
+func (b *reviewLoopMCPBridge) MCPGetTask(ctx context.Context, taskID string) (any, error) {
+	p, err := b.port()
+	if err != nil {
+		return nil, err
+	}
+	return p.MCPGetTask(ctx, taskID)
+}
+
+func (b *reviewLoopMCPBridge) MCPSubmitForReview(ctx context.Context, taskID string) (any, error) {
+	p, err := b.port()
+	if err != nil {
+		return nil, err
+	}
+	return p.MCPSubmitForReview(ctx, taskID)
+}
+
+func (b *reviewLoopMCPBridge) MCPListFindings(ctx context.Context, taskID string, round int) (any, error) {
+	p, err := b.port()
+	if err != nil {
+		return nil, err
+	}
+	return p.MCPListFindings(ctx, taskID, round)
+}
+
+func (b *reviewLoopMCPBridge) MCPRecordDecision(ctx context.Context, taskID, decision string) (any, error) {
+	p, err := b.port()
+	if err != nil {
+		return nil, err
+	}
+	return p.MCPRecordDecision(ctx, taskID, decision)
+}
+
+func (m *Module) publishAgentHookEvent(hp mcpserver.AgentHookPayload) {
+	if m == nil || m.host == nil {
+		return
+	}
+	ev := host.AgentProgramHookEvent{
+		AgentID:    hp.AgentID,
+		SessionID:  hp.SessionID,
+		EventName:  hp.EventName,
+		State:      hp.State,
+		ToolName:   hp.ToolName,
+		NativeID:   hp.NativeID,
+		WorkDir:    hp.WorkDir,
+		Message:    hp.Message,
+		FullyIdle:  hp.FullyIdle,
+		ReceivedAt: hp.ReceivedAt,
+	}
+	m.updateUI(func() {
+		if m.host == nil {
+			return
+		}
+		if bus := m.host.Events(); bus != nil {
+			uistore.Publish(bus, ev)
+		}
+	})
+}
 
 // ModuleID is the canonical identifier for the embedded local MCP Server UI feature.
 const ModuleID host.ModuleID = "mcp_server"
@@ -18,6 +108,7 @@ var (
 	_ host.Feature              = (*Module)(nil)
 	_ host.LifecycleHook        = (*Module)(nil)
 	_ host.StorageLifecycleHook = (*Module)(nil)
+	_ host.HookReceiverPort     = (*Module)(nil)
 )
 
 // Module manages the built-in loopback local MCP Server lifecycle, memory indexing, and embeddable UI card.
@@ -58,6 +149,7 @@ func (m *Module) Init(h host.HostContext) error {
 	m.ensureState()
 	if h != nil {
 		host.ProvideService(h, m)
+		host.ProvideService[host.HookReceiverPort](h, m)
 		if bus := h.Events(); bus != nil {
 			m.unsubConfig = uistore.Subscribe(bus, func(_ host.ConfigChangedEvent) {
 				m.statusRev.Bump()

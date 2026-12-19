@@ -427,14 +427,18 @@ type AuthChallengeRequest struct {
 	Echos       []bool
 }
 
-// HostKeyConfirmRequest 描述首次连接未知主机时的公钥指纹人工核验请求
+// HostKeyConfirmRequest 描述未知主机或公钥指纹变更时的 SHA-256 指纹人工核验请求
 type HostKeyConfirmRequest struct {
-	HostID      string
-	HostName    string
-	HostAddr    string
-	KeyType     string
-	Fingerprint string
-	PublicKey   string
+	HostID         string
+	HostName       string
+	HostAddr       string
+	KeyType        string
+	Fingerprint    string
+	PublicKey      string
+	Changed        bool   // true 表示远端公钥指纹相对已记录值发生变化（非首次连接）
+	OldKeyType     string // 变更前已记录的算法类型
+	OldFingerprint string // 变更前已记录的 SHA-256 指纹
+	IsJumpHost     bool   // 是否发生在跳板机握手阶段
 }
 
 // CredentialPromptKind 标识交互式凭据弹窗的输入类型（SSH 登录密码或加密私钥口令）

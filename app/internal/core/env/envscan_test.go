@@ -61,3 +61,72 @@ func TestParseOSReleaseAndResolveOSInfo(t *testing.T) {
 		}
 	}
 }
+
+func TestTranslatePathForEnvCrossOSAndMultiWSL(t *testing.T) {
+	t.Parallel()
+	winEnv := Environment{ID: "windows", Kind: KindWindows, Label: "Windows"}
+	wsl22 := Environment{ID: "wsl:Ubuntu-22.04:ssx", Kind: KindWSL, Distro: "Ubuntu-22.04", Label: "WSL (Ubuntu-22.04)"}
+	wsl24 := Environment{ID: "wsl:Ubuntu-24.04:ssx", Kind: KindWSL, Distro: "Ubuntu-24.04", Label: "WSL (Ubuntu-24.04)"}
+
+	cases := []struct {
+		name    string
+		raw     string
+		target  Environment
+		want    string
+		wantErr bool
+	}{
+		{"win_drive_to_wsl24", `D:\code\ssx\agent_deck`, wsl24, "/mnt/d/code/ssx/agent_deck", false},
+		{"win_drive_to_wsl22", `D:\code\ssx\agent_deck`, wsl22, "/mnt/d/code/ssx/agent_deck", false},
+		{"wsl_mnt_to_win", "/mnt/d/code/ssx/agent_deck", winEnv, `D:\code\ssx\agent_deck`, false},
+		{"wsl_unc_same_distro", `\\wsl.localhost\Ubuntu-24.04\home\ssx\proj`, wsl24, "/home/ssx/proj", false},
+		{"wsl_unc_different_distro_rejected", `\\wsl.localhost\Ubuntu-22.04\home\ssx\proj`, wsl24, "", true},
+		{"wsl_unc_to_win_kept", `\\wsl.localhost\Ubuntu-24.04\home\ssx\proj`, winEnv, `\\wsl.localhost\Ubuntu-24.04\home\ssx\proj`, false},
+		{"wsl_unc_mnt_to_win_drive", `\\wsl.localhost\Ubuntu-24.04\mnt\d\code\ssx`, winEnv, `D:\code\ssx`, false},
+		{"bare_unix_to_win_rejected", "/home/ssx/proj", winEnv, "", true},
+		{"bare_unix_to_wsl", "/home/ssx/proj", wsl24, "/home/ssx/proj", false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := TranslatePathForEnv(tc.raw, tc.target)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for raw=%q target=%s, got %q", tc.raw, tc.target.ID, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error for raw=%q target=%s: %v", tc.raw, tc.target.ID, err)
+			}
+			if got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCanonicalizeAndTranslatePathBetweenEnvs(t *testing.T) {
+	t.Parallel()
+	wsl22 := Environment{ID: "wsl:Ubuntu-22.04:ssx", Kind: KindWSL, Distro: "Ubuntu-22.04"}
+	wsl24 := Environment{ID: "wsl:Ubuntu-24.04:ssx", Kind: KindWSL, Distro: "Ubuntu-24.04"}
+	winEnv := Environment{ID: "windows", Kind: KindWindows}
+
+	if got := CanonicalizeProjectPath("/home/ssx/proj", wsl22); got != `\\wsl.localhost\Ubuntu-22.04\home\ssx\proj` {
+		t.Fatalf("CanonicalizeProjectPath = %q", got)
+	}
+	// Shared /mnt/d path stays cross-accessible between distros and Windows.
+	if got, err := TranslatePathBetweenEnvs("/mnt/d/code/ssx/agent_deck", wsl22, wsl24); err != nil || got != "/mnt/d/code/ssx/agent_deck" {
+		t.Fatalf("shared /mnt/d failed: got=%q err=%v", got, err)
+	}
+	if got, err := TranslatePathBetweenEnvs("/mnt/d/code/ssx/agent_deck", wsl22, winEnv); err != nil || got != `D:\code\ssx\agent_deck` {
+		t.Fatalf("shared /mnt/d -> win failed: got=%q err=%v", got, err)
+	}
+	// Bare Linux home path on Ubuntu-22.04 MUST be rejected when targeting Ubuntu-24.04.
+	if got, err := TranslatePathBetweenEnvs("/home/ssx/proj", wsl22, wsl24); err == nil {
+		t.Fatalf("expected cross-distro bare Linux path rejection, got %q", got)
+	}
+	// Same distro succeeds cleanly.
+	if got, err := TranslatePathBetweenEnvs("/home/ssx/proj", wsl22, wsl22); err != nil || got != "/home/ssx/proj" {
+		t.Fatalf("same distro failed: got=%q err=%v", got, err)
+	}
+}

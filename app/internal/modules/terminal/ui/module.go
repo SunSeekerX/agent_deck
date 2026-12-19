@@ -48,9 +48,15 @@ type Module struct {
 	lastRadarPollAt time.Time
 	radarPolling    atomic.Bool
 
-	unsubPaste  func()
-	unsubLocale func()
-	unsubConfig func()
+	unsubPaste     func()
+	unsubLocale    func()
+	unsubConfig    func()
+	unsubAgentHook func()
+
+	settlementMu            sync.Mutex
+	settlementTimers        map[string]*time.Timer
+	settlementTokens        map[string]uint64
+	settlementGraceOverride time.Duration
 
 	themeCache          termtheme.Cache
 	scrollbarThemeCache termtheme.ScopedTerminalThemeCache
@@ -212,6 +218,9 @@ func (m *Module) Init(h host.HostContext) error {
 					return
 				}
 				m.syncAppearanceOnConfigChange(ev.Reason)
+			})
+			m.unsubAgentHook = uistore.Subscribe(bus, func(ev host.AgentProgramHookEvent) {
+				m.onAgentProgramHook(ev)
 			})
 		}
 	}
@@ -552,6 +561,7 @@ func (m *Module) Shutdown(_ context.Context) error {
 	m.quittingFlag.Store(true)
 	m.bellFlashUntilNano.Store(0)
 	m.unsubscribeAll()
+	m.cancelAllAgentTurnSettlements()
 	m.stopOnce.Do(func() {
 		if m.stopCh != nil {
 			close(m.stopCh)
@@ -1515,6 +1525,10 @@ func (m *Module) unsubscribeAll() {
 	if m.unsubConfig != nil {
 		m.unsubConfig()
 		m.unsubConfig = nil
+	}
+	if m.unsubAgentHook != nil {
+		m.unsubAgentHook()
+		m.unsubAgentHook = nil
 	}
 }
 

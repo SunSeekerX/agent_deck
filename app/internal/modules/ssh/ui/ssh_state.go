@@ -82,6 +82,7 @@ type sshTerminalTab struct {
 	ConnectCancel    context.CancelFunc
 	ReconnectAttempt int
 	ReconnectCancel  context.CancelFunc
+	HostKeyChanged   *sshcore.HostKeyChangedError
 	StatusText       string
 	CWD              string
 	FollowSFTP       bool
@@ -364,9 +365,11 @@ type sshWorkspaceState struct {
 	remoteSynced map[string]bool
 
 	// 主机连接测试与批量测速缓存
-	testResults  map[string]sshcore.ConnectionTestResult
-	testingHost  map[string]bool
-	batchTesting bool
+	testResults    map[string]sshcore.ConnectionTestResult
+	hostLabels     map[string]string
+	knownHostsLoad uistore.LatestRunner
+	testingHost    map[string]bool
+	batchTesting   bool
 
 	// 终端内搜索条（支持正则/大小写/全词/导出命中行）
 	searchOpen    bool
@@ -468,6 +471,7 @@ func (a *Module) initSSHWorkspace() {
 		statsLoading:      map[string]bool{},
 		remoteSynced:      map[string]bool{},
 		testResults:       map[string]sshcore.ConnectionTestResult{},
+		hostLabels:        map[string]string{},
 		testingHost:       map[string]bool{},
 		demoSFTPDirs:      map[string][]sftpEntry{},
 		demoSFTPFiles:     map[string]string{},
@@ -515,14 +519,14 @@ func (a *Module) initSSHWorkspace() {
 	})
 	ws.vaultLock = sshcore.NewVaultLockManager(st)
 
-	ws.pool.SetStateHook(func(hostID string, connected bool, errMsg string) {
+	ws.pool.SetStateHook(func(hostID string, connected bool, err error) {
 		a.updateUI(func() {
 			if connected {
 				ws.activeHostIDs[hostID] = true
 			} else {
 				delete(ws.activeHostIDs, hostID)
-				if errMsg != "" {
-					a.pushToast(i18n.T("t_ssh_toast_disconnected"), errMsg, "warning")
+				if err != nil {
+					a.pushToast(i18n.T("t_ssh_toast_disconnected"), a.sshConnectionError(err), "warning")
 				}
 			}
 			ws.treeRev++
@@ -533,6 +537,14 @@ func (a *Module) initSSHWorkspace() {
 	ws.pool.SetCredentialPromptHandler(a.handlePoolCredentialPrompt)
 	ws.pool.SetCredentialSaveHandler(a.handlePoolCredentialSaved)
 	ws.pool.SetHostKeyConfirmHandler(a.sshCfg.ConfirmUnknownHostKey, a.handlePoolHostKeyConfirm)
+	ws.pool.SetKnownHostChangedHook(func(hostAddr string) {
+		a.updateUI(func() {
+			if a.sshWS != ws {
+				return
+			}
+			a.clearHostKeyMismatchState(hostAddr)
+		})
+	})
 	ws.xferQueue.SetChangeHook(func() {
 		snap := ws.xferQueue.Snapshot()
 		a.updateUI(func() {
@@ -1012,6 +1024,7 @@ func (a *Module) shutdownSSHWorkspace() {
 	if ws == nil {
 		return
 	}
+	ws.knownHostsLoad.Cancel()
 	for _, t := range ws.tabs {
 		a.archiveTabSessionLog(t, t.session, true)
 		if t.MacroCancel != nil {
@@ -1288,7 +1301,7 @@ func (a *Module) connectSSHHostWithPreAcquiredLease(target sshcore.HostProfile, 
 		Profile:        &profCopy,
 		widget:         wState,
 		Connecting:     true,
-		StatusText:     i18n.Tf("t_ssh_status_connecting", i18n.Args{"endpoint": effective.EndpointLabel()}),
+		StatusText:     i18n.Tf("t_ssh_status_connecting", i18n.Args{"endpoint": a.maskSSHEndpoint(effective.EndpointLabel())}),
 		FollowSFTP:     effective.FollowSFTP && proto == sshcore.ProtocolSSH,
 		ShowTimestamps: a.sshCfg.ShowLineTimestamps,
 	}
@@ -1379,11 +1392,17 @@ func (a *Module) connectSSHHostWithPreAcquiredLease(target sshcore.HostProfile, 
 				tab.ConnectCancel = nil
 				tab.Connecting = false
 				tab.Connected = false
+				if hkErr, ok := sshcore.AsHostKeyChangedError(err); ok {
+					tab.HostKeyChanged = hkErr
+				} else {
+					tab.HostKeyChanged = nil
+				}
 				if sshcore.IsAuthCanceledError(err) {
 					tab.StatusText = i18n.T("t_ssh_status_auth_canceled")
 				} else {
-					tab.StatusText = i18n.Tf("t_ssh_status_connect_failed", i18n.Args{"err": i18n.FormatError(err)})
-					a.pushToast(i18n.T("t_ssh_toast_connect_failed"), target.Name+" · "+i18n.FormatError(err), "error")
+					msg := a.sshConnectionError(err)
+					tab.StatusText = i18n.Tf("t_ssh_status_connect_failed", i18n.Args{"err": msg})
+					a.pushToast(i18n.T("t_ssh_toast_connect_failed"), a.sshHostLabel(target)+" · "+msg, "error")
 				}
 				if ws.focusedTabID == tab.ID {
 					a.focusTerminalWidget(tab)
@@ -1471,6 +1490,7 @@ func (a *Module) connectSSHHostWithPreAcquiredLease(target sshcore.HostProfile, 
 			tab.Connecting = false
 			tab.Connected = true
 			tab.ReconnectAttempt = 0
+			tab.HostKeyChanged = nil
 			tab.StatusText = i18n.Tf("t_ssh_status_connected_ms", i18n.Args{"ms": lease.LatencyMs})
 			ws.activeHostIDs[tab.HostID] = true
 			ws.treeRev++
@@ -1520,7 +1540,7 @@ func (a *Module) scheduleSSHConnectedServices(tab *sshTerminalTab, lease *sshcor
 			if ws.tunnels != nil && !a.isDemo() {
 				prof := *tab.Profile
 				go func() {
-					ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+					ctx, cancel := context.WithTimeout(sshcore.WithInteractiveAuth(context.Background(), false), 15*time.Second)
 					defer cancel()
 					if resumed := ws.tunnels.ResumeHostTunnels(ctx, prof.ID, prof); resumed > 0 {
 						a.updateUI(func() {
@@ -2064,7 +2084,8 @@ func (a *Module) reconnectTab(tab *sshTerminalTab, fromAuto bool) {
 		tab.Profile = &profCopy
 		tab.Connecting = true
 		tab.Connected = false
-		tab.StatusText = i18n.Tf("t_ssh_status_reconnecting", i18n.Args{"endpoint": host.EndpointLabel()})
+		tab.HostKeyChanged = nil
+		tab.StatusText = i18n.Tf("t_ssh_status_reconnecting", i18n.Args{"endpoint": a.maskSSHEndpoint(host.EndpointLabel())})
 		if a.isDemo() {
 			stream := termemu.NewDemoStream(host.User, host.Name, firstNonEmpty(tab.CWD, "/home/"+host.User), "")
 			tab.session = a.newBoundTermSession(tab, stream)
@@ -2117,16 +2138,21 @@ func (a *Module) reconnectTab(tab *sshTerminalTab, fromAuto bool) {
 					}
 					tab.ConnectCancel = nil
 					tab.Connecting = false
+					if hkErr, ok := sshcore.AsHostKeyChangedError(err); ok {
+						tab.HostKeyChanged = hkErr
+					} else {
+						tab.HostKeyChanged = nil
+					}
 					if sshcore.IsAuthCanceledError(err) {
 						tab.StatusText = i18n.T("t_ssh_status_auth_canceled")
 					} else {
-						tab.StatusText = i18n.Tf("t_ssh_status_reconnect_failed", i18n.Args{"err": i18n.FormatError(err)})
+						tab.StatusText = i18n.Tf("t_ssh_status_reconnect_failed", i18n.Args{"err": a.sshConnectionError(err)})
 					}
 					if a.sshWS.focusedTabID == tab.ID {
 						a.focusTerminalWidget(tab)
 					}
 					a.bumpTerm()
-					if fromAuto && a.sshCfg.AutoReconnect && !sshcore.IsAuthCanceledError(err) {
+					if fromAuto && a.sshCfg.AutoReconnect && !sshcore.IsAuthCanceledError(err) && !sshcore.IsHostKeyChangedError(err) {
 						a.scheduleSSHAutoReconnect(tab)
 					}
 				})
@@ -2179,6 +2205,7 @@ func (a *Module) reconnectTab(tab *sshTerminalTab, fromAuto bool) {
 				tab.Connecting = false
 				tab.Connected = true
 				tab.ReconnectAttempt = 0
+				tab.HostKeyChanged = nil
 				tab.StatusText = i18n.T("t_ssh_status_reconnected")
 				a.bumpTerm()
 				a.syncTerminalVisibility()
@@ -3304,18 +3331,76 @@ func (a *Module) testHostModalConnectionAsync() {
 }
 
 func (a *Module) resetModalHostKnownKeyAndRetest() {
-	if a.sshWS == nil {
+	m := &a.sshWS.hostModal
+	prof := a.buildHostProfileFromModal(m)
+	if m.TestResult.HostKeyMismatchAddr != sshHostAddress(prof) {
+		a.testHostModalConnectionAsync()
 		return
 	}
-	prof := a.buildHostProfileFromModal(&a.sshWS.hostModal)
-	if !a.isDemo() && a.sshWS.pool != nil {
-		if err := a.sshWS.pool.ResetKnownHost(prof.Host, prof.EffectivePort()); err != nil {
-			a.pushToast(i18n.T("t_ssh_toast_reset_fp_failed"), i18n.FormatError(err), "error")
+	seq := m.TestSeq
+	a.resetHostKnownKey(prof, func() {
+		if m.Open && m.TestSeq == seq && sshHostAddress(a.buildHostProfileFromModal(m)) == sshHostAddress(prof) {
+			a.testHostModalConnectionAsync()
+		}
+	})
+}
+
+func (a *Module) resetHostKnownKey(host sshcore.HostProfile, onReset func()) {
+	if a.guardSSHVaultLocked() {
+		return
+	}
+	a.touchSSHVaultActivity()
+	a.deleteKnownHostAsync(sshHostAddress(host), func(err error) {
+		if err != nil {
+			a.pushToast(i18n.T("t_ssh_toast_reset_fp_failed"), a.maskFreeText(i18n.FormatError(err)), "error")
 			return
 		}
+		a.pushToast(i18n.T("t_ssh_toast_reset_fp_done"), a.maskSSHEndpoint(host.EndpointLabel()), "info")
+		if onReset != nil {
+			onReset()
+		}
+	})
+}
+
+// 只按握手实际失配的地址清理，目标主机与跳板机可能不同。
+func (a *Module) clearHostKeyMismatchState(hostAddr string) {
+	ws := a.sshWS
+	termChanged := false
+	for _, tab := range ws.tabs {
+		if tab.HostKeyChanged != nil && tab.HostKeyChanged.HostAddr == hostAddr {
+			tab.HostKeyChanged = nil
+			tab.StatusText = i18n.T("t_ssh_toast_disconnected")
+			termChanged = true
+		}
 	}
-	a.pushToast(i18n.T("t_ssh_toast_reset_fp_done"), prof.EndpointLabel(), "info")
-	a.testHostModalConnectionAsync()
+	if termChanged {
+		a.bumpTerm()
+	}
+	treeChanged := false
+	for id, tr := range ws.testResults {
+		if tr.HostKeyMismatchAddr == hostAddr {
+			delete(ws.testResults, id)
+			treeChanged = true
+		}
+	}
+	if treeChanged {
+		ws.treeRev++
+		a.bumpTree()
+	}
+	if res := ws.hostModal.TestResult; res != nil && res.HostKeyMismatchAddr == hostAddr {
+		ws.hostModal.TestResult = nil
+		a.bumpModal()
+	}
+	if a.isDemo() {
+		return
+	}
+	m := &ws.keyVaultModal
+	m.AppKnownHostsLoaded = false
+	if m.Open && m.Tab == 3 {
+		a.loadAppKnownHosts()
+	} else {
+		ws.knownHostsLoad.Cancel()
+	}
 }
 
 func (a *Module) testSavedHostAsync(host sshcore.HostProfile) {
@@ -3357,9 +3442,9 @@ func (a *Module) testSavedHostAsync(host sshcore.HostProfile) {
 				if !res.SFTPOK {
 					sftpTxt = i18n.T("t_ssh_test_sftp_unavailable")
 				}
-				a.pushToast(i18n.T("t_ssh_toast_test_pass"), fmt.Sprintf("%s · %dms · %s", host.Name, res.TotalMs, sftpTxt), "success")
+				a.pushToast(i18n.T("t_ssh_toast_test_pass"), fmt.Sprintf("%s · %dms · %s", a.sshHostLabel(host), res.TotalMs, sftpTxt), "success")
 			} else {
-				a.pushToast(i18n.T("t_ssh_toast_test_fail"), fmt.Sprintf("%s · %s", host.Name, firstNonEmpty(res.Hint, res.Error)), "error")
+				a.pushToast(i18n.T("t_ssh_toast_test_fail"), fmt.Sprintf("%s · %s", a.sshHostLabel(host), a.maskFreeText(firstNonEmpty(res.Hint, res.Error))), "error")
 			}
 		})
 	}()
@@ -3409,7 +3494,7 @@ func (a *Module) testAllHostsAsync() {
 			sem <- struct{}{}
 			go func() {
 				defer func() { <-sem }()
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				ctx, cancel := context.WithTimeout(sshcore.WithInteractiveAuth(context.Background(), false), 10*time.Second)
 				defer cancel()
 				eff, _ := sshcore.ResolveEffectiveHostWithMap(hc, folderByID)
 				res := pool.TestConnection(ctx, eff, false)

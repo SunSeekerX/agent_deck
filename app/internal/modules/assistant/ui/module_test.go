@@ -1160,3 +1160,58 @@ func TestHarnessExpandableAuthorizationScopeFullReveal(t *testing.T) {
 		}
 	})
 }
+
+type stubOrchestrationPane struct {
+	attn int
+	rev  uint64
+}
+
+func (st *stubOrchestrationPane) RenderRail(p uikit.Palette) {
+	ui.Text("STUB_ORCH_RAIL").Style(s.FontSize(p.FS(11)), s.TextColor(p.Text))
+}
+
+func (st *stubOrchestrationPane) RenderMain(p uikit.Palette) {
+	ui.Text("STUB_ORCH_MAIN").Style(s.FontSize(p.FS(12)), s.TextColor(p.Text))
+}
+
+func (st *stubOrchestrationPane) AttentionBadgeCount() int { return st.attn }
+func (st *stubOrchestrationPane) Revision() uint64         { return st.rev }
+func (st *stubOrchestrationPane) TaskSummaries() []host.ReviewLoopTaskSummary {
+	return nil
+}
+func (st *stubOrchestrationPane) OpenTask(string) {}
+func (st *stubOrchestrationPane) SendSnippetToActiveTask(string, int, int, string) bool {
+	return false
+}
+
+func TestAssistantThreeWayRailSwitcherWithOrchestrationPort(t *testing.T) {
+	assistantWindowWithSources(t, t.TempDir(), "zh-Hans", uikit.SoftLightPalette(), nil, func(test uiTest) {
+		m, h, tt, click := test.m, test.h, test.tt, test.click
+		orch := &stubOrchestrationPane{attn: 2, rev: 1}
+		host.ProvideService[host.OrchestrationPanePort](h, orch)
+		m.railRev.Bump()
+		tt.Frame()
+
+		// Switch to Orchestrate tab via the 3-choice rail segmented control.
+		click(i18n.T("t_rl_tab_orchestrate"))
+		if m.railTab != railTabOrchestrate {
+			t.Fatalf("expected railTabOrchestrate (%d), got %d", railTabOrchestrate, m.railTab)
+		}
+		joined := strings.Join(tt.Texts(), "\n")
+		if !strings.Contains(joined, "STUB_ORCH_RAIL") || !strings.Contains(joined, "STUB_ORCH_MAIN") {
+			t.Fatalf("expected orchestration rail & main rendered, got:\n%s", joined)
+		}
+
+		// Switch to Schedules tab (m.railTab must stay 1 for backward compatibility).
+		click(tr("drawer_schedules"))
+		if m.railTab != railTabSchedules {
+			t.Fatalf("expected railTabSchedules (%d), got %d", railTabSchedules, m.railTab)
+		}
+
+		// Switch back to Chats tab.
+		click(tr("chat"))
+		if m.railTab != railTabChats {
+			t.Fatalf("expected railTabChats (%d), got %d", railTabChats, m.railTab)
+		}
+	})
+}

@@ -745,10 +745,10 @@ func (a *Module) renderSSHKeyVaultModal(p uikit.Palette) {
 		back := ui.Box().Key("sshkv-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(34), uikit.BackdropMotion)
 		mask.BindBackdrop(back)
 		mask.RenderHint(p, 34)
-		ui.Column().Key("sshkv-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(35), uikit.ModalMotion).PassThrough(true).Children(func() {
+		ui.Column().Key("sshkv-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(ui.Current())), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Padding(10, 16, 14, 16), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(35), uikit.ModalMotion).PassThrough(true).Children(func() {
 			title := i18n.T("t_ssh_keyvault_title")
 
-			panel := ui.Column().Key("sshkv-panel").Selectable().Style(s.Width(panelW), s.MaxHeight(640), s.Radius(13), s.Background(p.Drawer), s.BorderWidth(1), s.BorderColor(p.BorderStrong), s.Shadow(s.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), s.Overflow(s.Clip)).
+			panel := ui.Column().Key("sshkv-panel").Selectable().Style(s.Width(panelW), s.MaxHeight(uikit.OverlayMaxHeightFunc(ui.Current(), 640, uikit.DialogMaskHintReserve+24)), s.Radius(13), s.Background(p.Drawer), s.BorderWidth(1), s.BorderColor(p.BorderStrong), s.Shadow(s.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), s.Overflow(s.Clip)).
 				Modal().Role(ui.RoleDialog).Label(title)
 			mask.BindPanel(panel)
 			panel.Children(func() {
@@ -782,8 +782,13 @@ func (a *Module) renderSSHKeyVaultModal(p uikit.Palette) {
 							func() {
 								m.Tab = tc.idx
 								m.ErrMsg = ""
-								if tc.idx == 3 && !m.KnownHostsLoaded {
-									a.loadLocalKnownHosts()
+								if tc.idx == 3 {
+									if !m.AppKnownHostsLoaded {
+										a.loadAppKnownHosts()
+									}
+									if !m.KnownHostsLoaded {
+										a.loadLocalKnownHosts()
+									}
 								}
 								a.bumpModal()
 							})
@@ -804,6 +809,11 @@ func (a *Module) renderSSHKeyVaultModal(p uikit.Palette) {
 						h.writeBool(m.Deploying)
 						h.writeString(m.NewType)
 						h.writeBool(m.Busy)
+						h.writeInt(m.KnownHostsSource)
+						h.writeBool(m.AppKnownHostsLoaded)
+						h.writeUint64(m.AppKnownHostsRev)
+						h.writeInt(len(m.AppKnownHosts))
+						h.writeString(m.AppKnownHostRemoveAddr)
 						h.writeBool(m.KnownHostsLoaded)
 						h.writeInt(len(m.KnownHosts))
 						h.writeInt(m.KnownHostRemoveLine)
@@ -945,8 +955,30 @@ func (a *Module) renderSSHKeyVaultModal(p uikit.Palette) {
 
 								})
 
-							case 3: // 本地 ~/.ssh/known_hosts 指纹核查与末 6 位防误删移除
+							case 3: // 双源已知主机指纹管理（AgentDeck 内置 TOFU 数据库 + 本地 ~/.ssh/known_hosts）
 								khFilterRev := ui.NewSignal[uint64](0)
+								srcSig := uikit.BindInt(&m.KnownHostsSource, func(v int) {
+									m.ErrMsg = ""
+									m.StatusMsg = ""
+									m.AppKnownHostRemoveAddr = ""
+									m.KnownHostRemoveLine = 0
+									m.KnownHostConfirmTail = ""
+									if v == 0 && !m.AppKnownHostsLoaded {
+										a.loadAppKnownHosts()
+									} else if v == 1 && !m.KnownHostsLoaded {
+										a.loadLocalKnownHosts()
+									}
+									a.bumpModal()
+								})
+								ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+									uikit.RenderSegmented(p, srcSig,
+										i18n.Tf("t_ssh_known_hosts_src_app", i18n.Args{"count": len(m.AppKnownHosts)}),
+										i18n.Tf("t_ssh_known_hosts_src_local", i18n.Args{"count": len(m.KnownHosts)}),
+									).Key("kv-kh-src")
+								})
+								if m.KnownHostsSource == 0 {
+									ui.Text(i18n.T("t_ssh_known_hosts_app_hint")).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextMuted))
+								}
 								ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
 									ui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 										a.renderSSHLTRInput(p, "kv-kh-filter", &m.KnownHostFilter, i18n.T("t_ssh_known_hosts_filter_placeholder"), i18n.T("t_ssh_known_hosts_filter_placeholder"), false, func(_ string) {
@@ -954,29 +986,99 @@ func (a *Module) renderSSHKeyVaultModal(p uikit.Palette) {
 										})
 									})
 									uikit.RenderPillButton(p, "kv-kh-ref", uikit.IconRefresh, i18n.T("t_ssh_action_refresh"), false, func() {
-										a.loadLocalKnownHosts()
+										m.ErrMsg = ""
+										if m.KnownHostsSource == 0 {
+											a.loadAppKnownHosts()
+										} else {
+											a.loadLocalKnownHosts()
+										}
+										a.bumpModal()
 									})
 								})
 								ui.DynamicOn(func() struct {
 									rev  uint64
+									src  int
 									mask bool
 								} {
 									a.modalRev.Track()
 									return struct {
 										rev  uint64
+										src  int
 										mask bool
-									}{khFilterRev.Get(), a.privacyMask()}
-								}, func(_ struct {
+									}{khFilterRev.Get(), m.KnownHostsSource, a.privacyMask()}
+								}, func(k struct {
 									rev  uint64
+									src  int
 									mask bool
 								}) {
+									fq := strings.ToLower(strings.TrimSpace(m.KnownHostFilter))
+									if k.src == 0 {
+										if !m.AppKnownHostsLoaded && m.ErrMsg == "" {
+											ui.Text(i18n.T("t_common_loading")).Style(s.FontSize(p.FS(12)), s.TextColor(p.TextMuted))
+											return
+										}
+										if len(m.AppKnownHosts) == 0 {
+											ui.Column().Style(s.Width(s.Fill), s.Padding(20), s.Align(s.Center)).Children(func() {
+												ui.Text(i18n.T("t_ssh_known_hosts_app_empty")).Style(s.FontSize(p.FS(12)), s.TextColor(p.TextMuted))
+											})
+											return
+										}
+										hostNames := a.buildHostNameByAddrMap()
+										for idx, kh := range m.AppKnownHosts {
+											kc := kh
+											hostName := hostNames[strings.ToLower(kc.HostAddr)]
+											if fq != "" && !strings.Contains(strings.ToLower(kc.HostAddr+" "+hostName+" "+kc.KeyType+" "+kc.Fingerprint), fq) {
+												continue
+											}
+											confirming := m.AppKnownHostRemoveAddr == kc.HostAddr
+											ui.Column().Key(fmt.Sprintf("kv-akh-%d-%s", idx, kc.HostAddr)).Style(s.Width(s.Fill), s.Padding(9, 11), s.Gap(5), s.Radius(8), s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+												ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+													addrDisp := a.sshHostPrefix(kc.HostAddr) + a.maskSSHEndpoint(kc.HostAddr)
+													ui.Text(addrDisp).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
+													if hostNameDisp := a.maskFreeText(hostName); hostNameDisp != "" && !strings.EqualFold(hostNameDisp, addrDisp) {
+														uikit.RenderTinyTag(p, p.SurfaceSub, p.TextSecondary, hostNameDisp)
+													}
+													if kc.KeyType != "" {
+														uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, kc.KeyType)
+													}
+												})
+												ui.Text(kc.Fingerprint).Style(s.FontSize(p.FS(10)), s.Font(p.Mono()), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
+												ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+													if kc.AddedAt > 0 {
+														ui.Text(i18n.Tf("t_ssh_known_hosts_app_updated_at", i18n.Args{
+															"time": time.UnixMilli(kc.AddedAt).Format("2006-01-02 15:04"),
+														})).Style(s.FontSize(p.FS(10)), s.TextColor(p.TextMuted), s.NoShrink(true))
+													}
+													ui.Spacer()
+													a.renderSSHTinyBtn(p, fmt.Sprintf("kv-akh-cp-%d", idx), uikit.IconCopy, i18n.T("t_ssh_known_hosts_copy_fp"), false, func() {
+														a.copyTextToClipboard(a.maskSSHEndpoint(kc.HostAddr), kc.Fingerprint)
+													})
+													if !confirming {
+														a.renderSSHTinyBtn(p, fmt.Sprintf("kv-akh-rm-%d", idx), uikit.IconRefresh, i18n.T("t_ssh_known_hosts_app_reset_btn"), false, func() {
+															m.AppKnownHostRemoveAddr = kc.HostAddr
+															m.ErrMsg = ""
+															a.bumpModal()
+														})
+													} else {
+														uikit.RenderDangerAction(p, fmt.Sprintf("kv-akh-ok-%d", idx), uikit.IconTrash, i18n.T("t_ssh_known_hosts_app_confirm_reset"), func() {
+															a.confirmRemoveAppKnownHost(kc.HostAddr)
+														})
+														a.renderSSHTinyBtn(p, fmt.Sprintf("kv-akh-can-%d", idx), uikit.IconClose, i18n.T("t_common_cancel"), false, func() {
+															m.AppKnownHostRemoveAddr = ""
+															a.bumpModal()
+														})
+													}
+												})
+											})
+										}
+										return
+									}
 									if len(m.KnownHosts) == 0 {
 										ui.Column().Style(s.Width(s.Fill), s.Padding(20), s.Align(s.Center)).Children(func() {
 											ui.Text(i18n.T("t_ssh_known_hosts_empty")).Style(s.FontSize(p.FS(12)), s.TextColor(p.TextMuted))
 										})
 										return
 									}
-									fq := strings.ToLower(strings.TrimSpace(m.KnownHostFilter))
 									for _, kh := range m.KnownHosts {
 										kc := kh
 										if fq != "" && !strings.Contains(strings.ToLower(kc.HostDisplay+" "+kc.KeyType+" "+kc.Fingerprint), fq) {
@@ -1003,13 +1105,18 @@ func (a *Module) renderSSHKeyVaultModal(p uikit.Palette) {
 											ui.Text(kc.Fingerprint).Style(s.FontSize(p.FS(10)), s.Font(p.Mono()), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
 											ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
 												a.renderSSHTinyBtn(p, fmt.Sprintf("kv-kh-cp-%d", kc.LineNumber), uikit.IconCopy, i18n.T("t_ssh_known_hosts_copy_fp"), false, func() {
-													a.copyTextToClipboard(kc.HostDisplay, kc.Fingerprint)
+													lbl := kc.HostDisplay
+													if !kc.Hashed {
+														lbl = a.maskSSHEndpoint(lbl)
+													}
+													a.copyTextToClipboard(lbl, kc.Fingerprint)
 												})
 												if !confirming {
 													a.renderSSHTinyBtn(p, fmt.Sprintf("kv-kh-rm-%d", kc.LineNumber), uikit.IconTrash, i18n.T("t_ssh_known_hosts_remove_btn"), false, func() {
 														m.KnownHostRemoveLine = kc.LineNumber
 														m.KnownHostConfirmTail = ""
 														m.ErrMsg = ""
+														a.bumpModal()
 													})
 												} else {
 													ui.Box().Style(s.Width(150)).Children(func() {
@@ -1017,10 +1124,12 @@ func (a *Module) renderSSHKeyVaultModal(p uikit.Palette) {
 													})
 													uikit.RenderDangerAction(p, fmt.Sprintf("kv-kh-ok-%d", kc.LineNumber), uikit.IconTrash, i18n.T("t_ssh_known_hosts_confirm_remove"), func() {
 														a.confirmRemoveLocalKnownHost(kc)
+														a.bumpModal()
 													})
 													a.renderSSHTinyBtn(p, fmt.Sprintf("kv-kh-can-%d", kc.LineNumber), uikit.IconClose, i18n.T("t_common_cancel"), false, func() {
 														m.KnownHostRemoveLine = 0
 														m.KnownHostConfirmTail = ""
+														a.bumpModal()
 													})
 												}
 											})
@@ -1407,13 +1516,13 @@ func (a *Module) renderSSHChallengeModal(p uikit.Palette) {
 	})
 }
 
-// renderSSHHostKeyConfirmModal 渲染首次连接未知主机 SHA256 指纹人工确认弹窗
+// renderSSHHostKeyConfirmModal 渲染未知主机首次连接或已记录主机公钥指纹变更的 SHA-256 核验弹窗
 func (a *Module) renderSSHHostKeyConfirmModal(p uikit.Palette) {
 	m := &a.sshWS.hostKeyModal
 	if !m.Open {
 		return
 	}
-	panelW := a.sshModalWidth(480, 520)
+	panelW := a.sshModalWidth(520, 560)
 	ui.Overlay(func() {
 		mask := uikit.NewDialogMaskLock("ssh_host_key_modal", uikit.DialogMaskLockOptions{
 			Strict: true,
@@ -1421,43 +1530,126 @@ func (a *Module) renderSSHHostKeyConfirmModal(p uikit.Palette) {
 		back := ui.Box().Key("sshhk-back").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(p.Backdrop), s.ZIndex(38), uikit.BackdropMotion)
 		mask.BindBackdrop(back)
 		mask.RenderHint(p, 38)
-		ui.Column().Key("sshhk-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(39), uikit.ModalMotion).PassThrough(true).Children(func() {
-
-			panel := ui.Column().Key("sshhk-panel").Selectable().Style(s.Width(panelW), s.Radius(13), s.Background(p.Drawer), s.BorderWidth(1), s.BorderColor(p.BorderStrong), s.Shadow(s.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), s.Overflow(s.Clip)).
-				Modal().Role(ui.RoleDialog).Label(i18n.T("t_ssh_hostkey_modal_title"))
+		ui.Column().Key("sshhk-wrap").Style(s.Position(s.Absolute), s.Left(0), s.Top(uikit.OverlaySafeTop(ui.Current())), s.Right(0), s.Bottom(uikit.DialogMaskHintReserve), s.Padding(10, 16, 14, 16), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(39), uikit.ModalMotion).PassThrough(true).Children(func() {
+			titleFn := func() string {
+				a.modalRev.Track()
+				if m.Req.Changed {
+					return i18n.T("t_ssh_hostkey_changed_modal_title")
+				}
+				return i18n.T("t_ssh_hostkey_modal_title")
+			}
+			panel := ui.Column().Key("sshhk-panel").Selectable().Style(s.Width(panelW), s.MaxHeight(uikit.OverlayMaxHeightFunc(ui.Current(), 600, uikit.DialogMaskHintReserve+24)), s.Radius(13), s.Background(p.Drawer), s.BorderWidth(1), s.BorderColor(p.BorderStrong), s.Shadow(s.BoxShadow{X: 0, Y: 14, Blur: 38, Spread: 0, Color: p.ShadowDrawer}), s.Overflow(s.Clip)).
+				Modal().Role(ui.RoleDialog).Label(titleFn)
 			mask.BindPanel(panel)
 			panel.Children(func() {
-				ui.Row().Style(s.Padding(12, 16), s.Gap(8), s.Align(s.Center)).Children(func() {
+				ui.DynamicOn(func() uint64 {
+					a.modalRev.Track()
+					h := newSSHHash64()
+					h.writeBool(m.Req.Changed)
+					h.writeBool(m.Req.IsJumpHost)
+					h.writeString(m.Req.HostName)
+					h.writeString(m.Req.HostAddr)
+					h.writeString(m.Req.KeyType)
+					h.writeString(m.Req.Fingerprint)
+					h.writeString(m.Req.OldKeyType)
+					h.writeString(m.Req.OldFingerprint)
+					h.writeInt(len(m.Queue))
+					h.writeBool(a.privacyMask())
+					return h.sum()
+				}, func(_ uint64) {
+					req := m.Req
+					queueRem := len(m.Queue)
+					targetDisp := a.formatHostKeyDisplay(req.HostName, req.HostAddr)
+					hostBadge := a.formatHostKeyBadgeName(req.HostName, req.HostAddr)
+					copyLabel := a.maskSSHEndpoint(req.HostAddr)
+					headerIcon := uikit.IconShield
+					headerColor := p.Warning
+					modalTitle := i18n.T("t_ssh_hostkey_modal_title")
+					if req.Changed {
+						headerIcon = uikit.IconAlert
+						headerColor = p.Danger
+						modalTitle = i18n.T("t_ssh_hostkey_changed_modal_title")
+					}
 
-					ui.Icon(uikit.IconShield).Style(uikit.SizeAttr(16, 16), s.TextColor(p.Warning), s.NoShrink(true))
-
-					ui.Text(i18n.T("t_ssh_hostkey_modal_title")).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1))
-				})
-
-				ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
-				ui.Column().Style(s.Padding(14, 16), s.Gap(8)).Children(func() {
-
-					ui.Text(i18n.Tf("t_ssh_hostkey_modal_desc", i18n.Args{"host": m.Req.HostAddr})).Style(s.FontSize(p.FS(12)), s.TextColor(p.Text))
-
-					ui.Column().Style(s.Width(s.Fill), s.Padding(10, 12), s.Gap(4), s.Radius(8), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border)).Direction(ui.LeftToRight).Children(func() {
-
-						ui.Text(m.Req.KeyType).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.MonoFW(700))), s.Font(p.Mono()), s.TextColor(p.Accent))
-
-						ui.Text(m.Req.Fingerprint).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text))
+					ui.Row().Style(s.Padding(12, 16), s.Gap(8), s.Align(s.Center)).Children(func() {
+						ui.Icon(headerIcon).Style(uikit.SizeAttr(16, 16), s.TextColor(headerColor), s.NoShrink(true))
+						ui.Text(modalTitle).Style(s.FontSize(p.FS(14)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.Grow(1))
+						if hostBadge != "" {
+							uikit.RenderBadge(p, p.SurfaceSub, p.TextSecondary, hostBadge)
+						}
+						if req.IsJumpHost {
+							uikit.RenderBadge(p, p.DangerSoft, p.Danger, i18n.T("t_ssh_hostkey_jump_badge"))
+						}
 					})
-				})
 
-				ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
-				ui.Row().Style(s.Padding(10, 16), s.Gap(8)).Children(func() {
-					ui.Spacer()
-					uikit.RenderPillButton(p, "sshhk-reject", nil, i18n.T("t_ssh_hostkey_reject_btn"), false, func() {
-						a.submitHostKeyConfirmModal(false)
+					ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+					ui.Column().Style(s.Padding(14, 16), s.Gap(10)).Children(func() {
+						if req.Changed {
+							ui.Row().Style(s.Width(s.Fill), s.Padding(9, 12), s.Gap(8), s.Radius(8), s.Background(p.DangerSoft), s.BorderColor(p.Danger), s.BorderWidth(0, 0, 0, 3)).Children(func() {
+								ui.Text(i18n.Tf("t_ssh_hostkey_changed_modal_desc", i18n.Args{"host": targetDisp})).Style(s.FontSize(p.FS(12)), s.TextColor(p.Text), s.Grow(1))
+							})
+							// 原记录指纹（旧）
+							ui.Column().Key("sshhk-old-box").Style(s.Width(s.Fill), s.Padding(9, 12), s.Gap(4), s.Radius(8), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+								ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+									uikit.RenderTinyTag(p, p.Card, p.TextMuted, i18n.T("t_ssh_hostkey_old_label"))
+									if req.OldKeyType != "" {
+										uikit.RenderTinyTag(p, p.Card, p.TextSecondary, req.OldKeyType)
+									}
+									ui.Spacer()
+									a.renderSSHTinyBtn(p, "sshhk-cp-old", uikit.IconCopy, i18n.T("t_ssh_known_hosts_copy_fp"), false, func() {
+										a.copyTextToClipboard(copyLabel, req.OldFingerprint)
+									})
+								})
+								ui.Text(req.OldFingerprint).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextSecondary)).Direction(ui.LeftToRight)
+							})
+							// 本次远端指纹（新）
+							ui.Column().Key("sshhk-new-box").Style(s.Width(s.Fill), s.Padding(9, 12), s.Gap(4), s.Radius(8), s.Background(p.DangerSoft), s.BorderColor(p.Danger), s.BorderWidth(0, 0, 0, 3)).Children(func() {
+								ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+									uikit.RenderTinyTag(p, p.Danger, p.AccentText, i18n.T("t_ssh_hostkey_new_label"))
+									if req.KeyType != "" {
+										uikit.RenderTinyTag(p, p.Card, p.Danger, req.KeyType)
+									}
+									ui.Spacer()
+									a.renderSSHTinyBtn(p, "sshhk-cp-new", uikit.IconCopy, i18n.T("t_ssh_known_hosts_copy_fp"), false, func() {
+										a.copyTextToClipboard(copyLabel, req.Fingerprint)
+									})
+								})
+								ui.Text(req.Fingerprint).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoFW(700))), s.TextColor(p.Text)).Direction(ui.LeftToRight)
+							})
+						} else {
+							ui.Text(i18n.Tf("t_ssh_hostkey_modal_desc", i18n.Args{"host": targetDisp})).Style(s.FontSize(p.FS(12)), s.TextColor(p.Text))
+							ui.Column().Key("sshhk-fp-box").Style(s.Width(s.Fill), s.Padding(10, 12), s.Gap(5), s.Radius(8), s.Background(p.SurfaceSub), s.BorderWidth(1), s.BorderColor(p.Border)).Children(func() {
+								ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+									uikit.RenderTinyTag(p, p.AccentSoft, p.Accent, req.KeyType)
+									ui.Spacer()
+									a.renderSSHTinyBtn(p, "sshhk-cp-fp", uikit.IconCopy, i18n.T("t_ssh_known_hosts_copy_fp"), false, func() {
+										a.copyTextToClipboard(copyLabel, req.Fingerprint)
+									})
+								})
+								ui.Text(req.Fingerprint).Style(s.FontSize(p.FS(11.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.Text)).Direction(ui.LeftToRight)
+							})
+						}
 					})
 
-					uikit.RenderPrimaryAction(p, "sshhk-trust", uikit.IconCheck, i18n.T("t_ssh_hostkey_trust_btn"), func() {
-						a.submitHostKeyConfirmModal(true)
+					ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Divider))
+					ui.Row().Style(s.Padding(10, 16), s.Gap(8), s.Align(s.Center)).Children(func() {
+						if queueRem > 0 {
+							ui.Text(i18n.Tf("t_ssh_hostkey_queue_more", i18n.Args{"count": queueRem})).Style(s.FontSize(p.FS(11)), s.TextColor(p.TextMuted))
+						}
+						ui.Spacer()
+						uikit.RenderPillButton(p, "sshhk-reject", nil, i18n.T("t_ssh_hostkey_reject_btn"), false, func() {
+							a.submitHostKeyConfirmModal(false)
+						})
+						if req.Changed {
+							uikit.RenderDangerAction(p, "sshhk-trust", uikit.IconShield, i18n.T("t_ssh_hostkey_update_trust_btn"), func() {
+								a.submitHostKeyConfirmModal(true)
+							})
+						} else {
+							uikit.RenderPrimaryAction(p, "sshhk-trust", uikit.IconCheck, i18n.T("t_ssh_hostkey_trust_btn"), func() {
+								a.submitHostKeyConfirmModal(true)
+							})
+						}
 					})
-
 				})
 			})
 		})

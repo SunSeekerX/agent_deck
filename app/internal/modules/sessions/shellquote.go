@@ -191,7 +191,12 @@ func BuildSafeResumeCommand(env envscan.Environment, m SessionMeta) string {
 			return ""
 		}
 		return "dsh tui --resume " + QuoteShellArg(env, sid)
-	case cursorAgentID, antigravityAgentID, "cline", "roo", "kilocode", "hermes", "openclaw", "aider", "continue", "mcode", "zed":
+	case antigravityAgentID, "antigravity_cli":
+		if sid == "" {
+			return ""
+		}
+		return "agy --conversation " + QuoteShellArg(env, sid)
+	case cursorAgentID, "cline", "roo", "kilocode", "hermes", "openclaw", "aider", "continue", "mcode", "zed":
 		return ""
 	default:
 		return strings.TrimSpace(m.ResumeCommand)

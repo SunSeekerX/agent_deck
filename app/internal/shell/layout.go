@@ -254,7 +254,7 @@ func (a *App) renderTopBar(sideW float32) {
 			if !a.inConversation() {
 				if a.cfg.SidebarCollapsed { a.renderBrandLogoButton(p, "topbar-brand-logo"); a.renderModeSwitcher(p, "topbar-mode"); a.renderVersionTagButton(p, "topbar-version-btn", p.AccentSoft, p.Accent) }
 				uikit.RenderIconButton(p, "toggle-rail", uikit.IconSidebar, i18n.T(pick(a.cfg.SidebarCollapsed, "t_nav_topbar_expand_sidebar", "t_nav_topbar_collapse_sidebar")), false, a.ToggleSidebar)
-			} else { a.renderBrandLogoButton(p, "chat-brand-logo"); a.renderModeSwitcher(p, "topbar-mode"); a.renderVersionTagButton(p, "chat-version-btn", p.AccentSoft, p.Accent) }
+			} else { icon, _, tip := appearanceMeta(a.effectiveAppearanceMode()); a.renderBrandLogoButton(p, "chat-brand-logo"); a.renderModeSwitcher(p, "topbar-mode"); a.renderVersionTagButton(p, "chat-version-btn", p.AccentSoft, p.Accent); uikit.RenderIconButton(p, "cycle-theme", icon, tip, false, func() { a.CycleAppearance(); a.TrackFeature(string(telemetry.CategorySwitch), "topbar.appearance.cycle", string(a.activeModule), nil) }) }
 		})
 		if a.inConversation() { a.searchInput = nil } else {
 			qActive := func() bool { return strings.TrimSpace(a.querySig.Get()) != "" }
@@ -287,10 +287,8 @@ func (a *App) renderTopBar(sideW float32) {
 				if tight.Peek() == 0 { a.renderNotifyPill(p, false, "topbar-notify") }
 				uikit.RenderPrivacyToggleButton(p, "topbar-privacy", a.cfg.PrivacyMask, true, actions.Privacy)
 				uikit.RenderIconButton(p, "topbar-lang", uikit.IconGlobe, actions.LanguageName, a.hubUI.LangPopoverOpen, actions.Language)
+				uikit.RenderPillButton(p, "topbar-settings", uikit.IconSettings, i18n.T("t_nav_action_settings"), a.activeModule == host.ModuleSettings && !ws, actions.Settings)
 			}
-			mode := a.effectiveAppearanceMode()
-			uikit.RenderIconButton(p, "cycle-theme", pick(mode == appcfg.AppearanceLight, uikit.IconSun, pick(mode == appcfg.AppearanceDark, uikit.IconMoon, uikit.IconThemeAuto)), i18n.T(pick(mode == appcfg.AppearanceLight, "t_nav_topbar_appearance_light", pick(mode == appcfg.AppearanceDark, "t_nav_topbar_appearance_dark", "t_nav_topbar_appearance_system"))), false, actions.Appearance)
-			if a.inConversation() { uikit.RenderPillButton(p, "topbar-settings", uikit.IconSettings, i18n.T("t_nav_action_settings"), a.activeModule == host.ModuleSettings && !ws, actions.Settings) }
 		})
 	})
 }
@@ -363,6 +361,8 @@ func (a *App) renderStatusBar() {
 			a.renderStatusBarAwakePill(p)
 			uikit.RenderBarPill(p, true, "sb-privacy", i18n.T(pick(a.cfg.PrivacyMask, "t_privacy_pill_on", "t_privacy_pill_off")), i18n.T(pick(a.cfg.PrivacyMask, "t_privacy_tip_on", "t_privacy_tip_off")), s.Transparent, pick(a.cfg.PrivacyMask, p.AccentSoft, p.WarningSoft), pick(a.cfg.PrivacyMask, p.AccentBorder, p.Warning), pick(a.cfg.PrivacyMask, p.Accent, p.Warning), pick(a.cfg.PrivacyMask, uikit.IconEyeOff, uikit.IconEye), "", func() { host.TogglePrivacyMask(a) })
 			uikit.RenderBarPill(p, true, "sb-lang", i18n.InfoFor(a.EffectiveLocale()).NativeName, i18n.T("t_settings_lang_title"), s.Transparent, pick(a.hubUI.LangPopoverOpen, p.AccentSoft, s.Transparent), pick(a.hubUI.LangPopoverOpen, p.AccentBorder, s.Transparent), pick(a.hubUI.LangPopoverOpen, p.Accent, p.TextSecondary), uikit.IconGlobe, "", func() { a.togglePopover(&a.hubUI.LangPopoverOpen) })
+			themeIcon, themeLbl, themeTip := appearanceMeta(a.effectiveAppearanceMode())
+			uikit.RenderBarPill(p, true, "sb-theme", themeLbl, themeTip, s.Transparent, s.Transparent, s.Transparent, p.TextSecondary, themeIcon, "", func() { a.CycleAppearance(); a.TrackFeature(string(telemetry.CategorySwitch), "statusbar.appearance.cycle", string(a.activeModule), nil) })
 			a.renderNotifyPill(p, true, "sb-notify")
 			setAct, setLbl := (!a.isWorkspaceMode() && a.activeModule == host.ModuleSettings) || ui.Untrack(func() bool { return a.overlays.TopOpenID() == "settings_drawer" }), i18n.T("t_nav_action_settings")
 			uikit.RenderBarPill(p, true, "sb-settings", setLbl, setLbl, s.Transparent, pick(setAct, p.AccentSoft, s.Transparent), pick(setAct, p.AccentBorder, s.Transparent), pick(setAct, p.Accent, p.TextSecondary), uikit.IconSettings, "", a.toggleSettings)
@@ -443,6 +443,7 @@ func (a *App) registerGlobalShortcuts() {
 func effectiveTopBarHeight(bar ui.TitleBar) float32 { return max(float32(topBarHeight), max(bar.Height, bar.Bottom)) }
 func (a *App) isWorkspaceMode() bool               { return a.cfg.NormalizedSidebarMode() == "workspace" }
 func (a *App) effectiveAppearanceMode() appcfg.AppearanceMode { return pick(a.opts.AppearanceOverride != "", a.opts.AppearanceOverride, a.cfg.Appearance()) }
+func appearanceMeta(m appcfg.AppearanceMode) (*ui.SVG, string, string) { return pick(m == appcfg.AppearanceLight, uikit.IconSun, pick(m == appcfg.AppearanceDark, uikit.IconMoon, uikit.IconThemeAuto)), i18n.T(pick(m == appcfg.AppearanceLight, "t_settings_appearance_light", pick(m == appcfg.AppearanceDark, "t_settings_appearance_dark", "t_settings_appearance_system"))), i18n.T(pick(m == appcfg.AppearanceLight, "t_nav_topbar_appearance_light", pick(m == appcfg.AppearanceDark, "t_nav_topbar_appearance_dark", "t_nav_topbar_appearance_system"))) }
 func (a *App) drawerTransition() s.Attr            { return pick(a.IsRTL(), uikit.DrawerMotionRTL, uikit.DrawerMotion) }
 func searchPlaceholderForModule(m host.ModuleID, ws bool) string { return pick(ws, i18n.T("t_codews_topbar_search_placeholder"), i18n.Lookup("t_nav_search_"+strings.ToLower(string(m)), i18n.T("t_nav_search_agents"))) }
 func (a *App) EffectiveDark(systemDark bool) bool { m := a.effectiveAppearanceMode(); return pick(m == appcfg.AppearanceLight, false, pick(m == appcfg.AppearanceDark, true, systemDark)) }

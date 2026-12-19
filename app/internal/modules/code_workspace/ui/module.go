@@ -100,9 +100,11 @@ type Module struct {
 	gitRev     uikit.Rev
 	modalRev   uikit.Rev
 	termRev    uikit.Rev
+	orchRev    uikit.Rev
 
 	unsubLocale func()
 	unsubConfig func()
+	unsubOrch   func()
 }
 
 var (
@@ -184,6 +186,11 @@ func (m *Module) Init(h host.HostContext) error {
 				}
 				m.syncTerminalAppearanceOnConfigChange(ev.Reason)
 				m.syncTickNeedFlags()
+			})
+			m.unsubOrch = uistore.Subscribe(bus, func(_ host.ReviewLoopChangedEvent) {
+				m.updateUI(func() {
+					m.orchRev.Bump()
+				})
 			})
 		}
 	}
@@ -778,6 +785,10 @@ func (m *Module) Shutdown(_ context.Context) error {
 	if m.unsubConfig != nil {
 		m.unsubConfig()
 		m.unsubConfig = nil
+	}
+	if m.unsubOrch != nil {
+		m.unsubOrch()
+		m.unsubOrch = nil
 	}
 	if m.cwsPower != nil && m.cwsPower.SearchModal.cancel != nil {
 		m.cwsPower.SearchModal.cancel()

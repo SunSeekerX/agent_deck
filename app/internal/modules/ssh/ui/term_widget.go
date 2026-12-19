@@ -860,7 +860,7 @@ func (a *Module) renderNativeTerminalPane(p uikit.Palette, tab *sshTerminalTab) 
 		w.scrollbarStyle = barStyle
 
 		focusedPane := a.sshWS != nil && a.sshWS.focusedTabID == tab.ID
-		w.drawTerminal(pt, r, tab, tp, p.Dark, themeKey, monoFont, focusedPane && w.focused, sshCfg.CursorStyle, sshCfg.CursorBlink, sshCfg.LogHighlightEnabled, hlProfile, hlSig, customRules, w.dragOver, w.hovered, barMode, barStyle)
+		w.drawTerminal(pt, r, tab, a, tp, p.Dark, themeKey, monoFont, focusedPane && w.focused, sshCfg.CursorStyle, sshCfg.CursorBlink, sshCfg.LogHighlightEnabled, hlProfile, hlSig, customRules, w.dragOver, w.hovered, barMode, barStyle)
 	})
 }
 
@@ -1008,7 +1008,7 @@ func (a *Module) buildTerminalContextMenu(m *ui.Menu, tab *sshTerminalTab) {
 	}))
 }
 
-func (w *terminalWidgetState) drawTerminal(pt *ui.Painter, r ui.Rect, tab *sshTerminalTab, tp termThemePalette, dark bool, themeKey, monoFont string, hasFocus bool, cursorPref string, cursorBlink bool, hlEnabled bool, hlProfile, hlSig string, customRules []sshcore.HighlightRule, dragOver bool, hovered bool, barMode string, barStyle ui.ScrollbarStyle) {
+func (w *terminalWidgetState) drawTerminal(pt *ui.Painter, r ui.Rect, tab *sshTerminalTab, a *Module, tp termThemePalette, dark bool, themeKey, monoFont string, hasFocus bool, cursorPref string, cursorBlink bool, hlEnabled bool, hlProfile, hlSig string, customRules []sshcore.HighlightRule, dragOver bool, hovered bool, barMode string, barStyle ui.ScrollbarStyle) {
 	w.ensureMetrics(monoFont)
 	w.lastW = r.W
 	w.lastH = r.H
@@ -1052,7 +1052,7 @@ func (w *terminalWidgetState) drawTerminal(pt *ui.Painter, r ui.Rect, tab *sshTe
 	}
 
 	if tab.session == nil {
-		msg := tab.StatusText
+		msg := a.sshTabStatus(tab)
 		if msg == "" {
 			msg = i18n.T("t_terminal_widget_connecting")
 		}
@@ -1063,7 +1063,11 @@ func (w *terminalWidgetState) drawTerminal(pt *ui.Painter, r ui.Rect, tab *sshTe
 		l := pt.ShapeText(msg, style.FontSize(msgFS), max(r.W-32, 0))
 		pt.Text(l, r.X+16, r.Y+16, tp.Fg)
 		if !tab.Connecting && !tab.Connected {
-			hint := i18n.T("t_ssh_canvas_press_r_reconnect")
+			hintKey := "t_ssh_canvas_press_r_reconnect"
+			if tab.HostKeyChanged != nil {
+				hintKey = "t_ssh_canvas_press_r_verify_hostkey"
+			}
+			hint := i18n.T(hintKey)
 			hl := pt.ShapeText(hint, style.FontSize(max(float32(10), msgFS-1)), max(r.W-32, 0))
 			pt.Text(hl, r.X+16, r.Y+16+l.Height+10, tp.Fg.Alpha(0.64))
 		}

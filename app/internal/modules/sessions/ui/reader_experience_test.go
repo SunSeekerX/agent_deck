@@ -919,3 +919,590 @@ func TestResolveFreshDetailRejectsLateOlderCallbackRegression(t *testing.T) {
 		}
 	})
 }
+
+func TestSessionsReaderDialogueModeCapsuleExpandSearchAndPersistence(t *testing.T) {
+	ui.TakeTurn(t)
+	prevLocale := i18n.Active()
+	t.Cleanup(func() { i18n.SetActive(prevLocale) })
+	i18n.SetActive("zh-Hans")
+
+	tmp := t.TempDir()
+	h := newStubSessionsHost(false)
+	h.locale = "zh-Hans"
+	h.dataDir = tmp
+
+	meta1 := sessions.SessionMeta{
+		Key:          "windows:claude:dlg-1",
+		AgentID:      "claude",
+		AgentName:    "Claude Code",
+		EnvID:        "windows",
+		EnvLabel:     "Windows 11",
+		SessionID:    "dlg-1",
+		Title:        "Refactor timeout logic",
+		ProjectDir:   `D:\code\ssx\agent_deck`,
+		LastActiveAt: time.Now().UnixMilli(),
+		Format:       "jsonl",
+	}
+	meta2 := sessions.SessionMeta{
+		Key:          "windows:codex:dlg-2",
+		AgentID:      "codex",
+		AgentName:    "Codex CLI",
+		EnvID:        "windows",
+		EnvLabel:     "Windows 11",
+		SessionID:    "dlg-2",
+		Title:        "Second session check",
+		ProjectDir:   `D:\code\ssx\agent_deck`,
+		LastActiveAt: time.Now().UnixMilli() - 5000,
+		Format:       "jsonl",
+	}
+
+	detail1 := sessions.SessionDetail{
+		Meta: meta1,
+		Turns: []sessions.TurnAnchor{
+			{TurnID: "t1", MessageIndex: 0, Title: "Fix gateway timeout"},
+			{TurnID: "t2", MessageIndex: 5, Title: "Confirm graceful shutdown"},
+		},
+		Messages: []sessions.SessionMessage{
+			{
+				ID: "u1", TurnID: "t1", Role: "user", Timestamp: meta1.LastActiveAt - 5000,
+				Blocks: []sessions.SessionBlock{{Type: sessions.BlockText, Text: "USER_PROMPT_FIRST_TURN"}},
+			},
+			{
+				ID: "a1", TurnID: "t1", Role: "assistant", Timestamp: meta1.LastActiveAt - 4500,
+				Blocks: []sessions.SessionBlock{
+					{Type: sessions.BlockThinking, Summary: "THINKING_HIDDEN_SUMMARY", Text: "THINKING_HIDDEN_BODY"},
+					{
+						Type: sessions.BlockToolCall, CallID: "call-edit-1", ToolName: "Edit", ToolKind: sessions.ToolEdit,
+						Title: "internal/gateway/server.go", InputPreview: "INPUT_TOKEN_ALPHA",
+						Diff: &sessions.DiffSummary{FilePath: "internal/gateway/server.go", Added: 12, Removed: 2},
+					},
+				},
+			},
+			{
+				ID: "tr1", TurnID: "t1", Role: "tool", Timestamp: meta1.LastActiveAt - 4200,
+				Blocks: []sessions.SessionBlock{
+					{Type: sessions.BlockToolResult, CallID: "call-edit-1", Status: "ok", OutputPreview: "PAIRED_OUTPUT_MARKER_987", DurationMs: 55},
+				},
+			},
+			{
+				ID: "a2", TurnID: "t1", Role: "assistant", Timestamp: meta1.LastActiveAt - 3800,
+				Blocks: []sessions.SessionBlock{
+					{Type: sessions.BlockToolCall, CallID: "call-bash-2", ToolName: "Bash", ToolKind: sessions.ToolShell, Title: "go test ./internal/gateway/..."},
+				},
+			},
+			{
+				ID: "tr2", TurnID: "t1", Role: "tool", Timestamp: meta1.LastActiveAt - 3500,
+				Blocks: []sessions.SessionBlock{
+					{Type: sessions.BlockToolResult, CallID: "call-bash-2", Status: "error", OutputPreview: "UNIQUE_STDERR_BOOM_777", DurationMs: 140},
+				},
+			},
+			{
+				ID: "a3", TurnID: "t1", Role: "assistant", Timestamp: meta1.LastActiveAt - 3000,
+				Blocks: []sessions.SessionBlock{{Type: sessions.BlockText, Text: "AGENT_FINAL_ANSWER_TURN1"}},
+			},
+			{
+				ID: "u2", TurnID: "t2", Role: "user", Timestamp: meta1.LastActiveAt - 2000,
+				Blocks: []sessions.SessionBlock{{Type: sessions.BlockText, Text: "USER_PROMPT_SECOND_TURN"}},
+			},
+			{
+				ID: "a4", TurnID: "t2", Role: "assistant", Timestamp: meta1.LastActiveAt - 1000,
+				Blocks: []sessions.SessionBlock{{Type: sessions.BlockText, Text: "AGENT_FINAL_ANSWER_TURN2"}},
+			},
+		},
+	}
+	detail2 := sessions.SessionDetail{
+		Meta: meta2,
+		Messages: []sessions.SessionMessage{
+			{ID: "s2u1", Role: "user", Blocks: []sessions.SessionBlock{{Type: sessions.BlockText, Text: "Second session user"}}},
+			{ID: "s2a1", Role: "assistant", Blocks: []sessions.SessionBlock{{Type: sessions.BlockText, Text: "Second session reply"}}},
+		},
+	}
+
+	m := New()
+	m.loadDetailFn = func(meta sessions.SessionMeta, _ *sessions.Store, _ bool) (sessions.SessionDetail, error) {
+		if meta.Key == meta2.Key {
+			return detail2, nil
+		}
+		return detail1, nil
+	}
+	if err := m.Init(h); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	defer func() { _ = m.Shutdown(context.Background()) }()
+
+	h.UpdateUI(func() {
+		m.sessionDetail = &detail1
+		m.selectedSessionKey = meta1.Key
+		m.sessionLoading = false
+		m.detailLoadedMeta = meta1
+		m.detailLoadedValid = true
+		m.SetSessions([]sessions.SessionMeta{meta1, meta2})
+		m.detailRev.Bump()
+	})
+
+	pal := uikit.PaletteFor(false)
+	tt := ui.NewTester(func() {
+		c := ui.Current()
+		c.SetMenuPresentation(ui.PopoverMenus)
+		c.SetTheme(uikit.BuildUIThemeWithOptions(pal, uikit.EffectiveUIFontFamilyForLocale(appcfg.FontRounded, "", "zh-Hans"), pal.FS(12)))
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			m.Render(pal)
+		})
+	}, 1280, 800)
+	defer tt.Close()
+	tt.SetLocale("zh-Hans")
+	tt.Frame()
+
+	// 1. Default view mode is Dialogue: user/agent dialogue visible, raw tool cards hidden, compact process capsule present.
+	if m.ReaderViewMode() != sessions.ReaderViewDialogue {
+		t.Fatalf("default ReaderViewMode = %q, want %q", m.ReaderViewMode(), sessions.ReaderViewDialogue)
+	}
+	if _, ok := tt.Find("USER_PROMPT_FIRST_TURN"); !ok {
+		t.Fatal("expected first user prompt visible in default dialogue view")
+	}
+	if _, ok := tt.Find("AGENT_FINAL_ANSWER_TURN1"); !ok {
+		t.Fatal("expected assistant text reply visible in default dialogue view")
+	}
+	if _, ok := tt.Find("internal/gateway/server.go"); ok {
+		t.Fatal("expected tool call title hidden inside collapsed capsule by default")
+	}
+	pairedOutLabel := i18n.Tf("t_sessions_block_output_preview", i18n.Args{"content": "PAIRED_OUTPUT_MARKER_987"})
+	stderrOutLabel := i18n.Tf("t_sessions_block_output_preview", i18n.Args{"content": "UNIQUE_STDERR_BOOM_777"})
+	if _, ok := tt.Find(pairedOutLabel); ok {
+		t.Fatal("expected tool output hidden by default")
+	}
+	capsuleText := "2 次工具 · 改 1 个文件 · 1 段思考"
+	capRect, ok := tt.Find(capsuleText)
+	if !ok {
+		t.Fatalf("expected compact process capsule %q in dialogue view", capsuleText)
+	}
+
+	// 2. Click process capsule to expand in place, then click paired tool call to inspect paired output.
+	tt.ClickAt(ui.Point{X: capRect.X + capRect.W/2, Y: capRect.Y + capRect.H/2})
+	tt.Frame()
+	toolRect, ok := tt.Find("internal/gateway/server.go")
+	if !ok {
+		t.Fatal("expected tool call visible after expanding process capsule")
+	}
+	tt.ClickAt(ui.Point{X: toolRect.X + toolRect.W/2, Y: toolRect.Y + toolRect.H/2})
+	tt.Frame()
+	if _, ok := tt.Find(pairedOutLabel); !ok {
+		t.Fatal("expected paired tool output visible inside expanded tool call block")
+	}
+	// Collapse capsule back.
+	tt.ClickAt(ui.Point{X: capRect.X + capRect.W/2, Y: capRect.Y + capRect.H/2})
+	tt.Frame()
+	if _, ok := tt.Find("internal/gateway/server.go"); ok {
+		t.Fatal("expected tool call hidden again after collapsing process capsule")
+	}
+
+	// 3. In-session search hitting hidden tool output auto-reveals & auto-expands matched block, then restores on clear.
+	h.UpdateUI(func() {
+		m.detailSearchOpen = true
+		m.detailSearch = "UNIQUE_STDERR_BOOM_777"
+		m.detailRev.Bump()
+	})
+	tt.Frame()
+	if _, ok := tt.Find(i18n.T("t_sessions_in_search_hit_output")); !ok {
+		t.Fatal("expected Output match source badge when search hits hidden tool output")
+	}
+	if _, ok := tt.Find(stderrOutLabel); !ok {
+		t.Fatal("expected matched tool output auto-expanded during search")
+	}
+	if m.ReaderViewMode() != sessions.ReaderViewDialogue {
+		t.Fatal("temporary search reveal must not mutate saved ReaderViewMode")
+	}
+	// Clear search -> returns to clean dialogue view with process capsule collapsed.
+	h.UpdateUI(func() {
+		m.detailSearch = ""
+		m.detailSearchOpen = false
+		m.detailRev.Bump()
+	})
+	tt.Frame()
+	if _, ok := tt.Find(stderrOutLabel); ok {
+		t.Fatal("expected hidden tool output restored to hidden state after clearing search")
+	}
+	if _, ok := tt.Find(capsuleText); !ok {
+		t.Fatal("expected compact process capsule restored after clearing search")
+	}
+
+	// 4. Switch segmented control to Full view -> persists to config and keeps paired output without standalone Tool role cards.
+	fullBtnRect, ok := tt.Find(i18n.T("t_sessions_view_full"))
+	if !ok {
+		t.Fatal("expected Full segmented control option visible")
+	}
+	tt.ClickAt(ui.Point{X: fullBtnRect.X + fullBtnRect.W/2, Y: fullBtnRect.Y + fullBtnRect.H/2})
+	tt.Frame()
+	if m.ReaderViewMode() != sessions.ReaderViewFull {
+		t.Fatalf("expected ReaderViewMode == full after clicking segmented control, got %q", m.ReaderViewMode())
+	}
+	if _, ok := tt.Find("internal/gateway/server.go"); !ok {
+		t.Fatal("expected tool call directly visible in Full view")
+	}
+	if _, ok := tt.Find(i18n.T("t_sessions_role_tool")); ok {
+		t.Fatal("expected paired Tool role cards absorbed into corresponding tool calls in Full view")
+	}
+
+	// 5. Switching session keeps Full mode; TOML round-trip + fresh Module.Init restores persisted Full mode.
+	h.UpdateUI(func() {
+		m.SelectSession(meta2)
+	})
+	if m.ReaderViewMode() != sessions.ReaderViewFull {
+		t.Fatalf("expected ReaderViewMode preserved across session switch, got %q", m.ReaderViewMode())
+	}
+	cfgPath := filepath.Join(tmp, "config.toml")
+	if err := appcfg.SaveAtomic(cfgPath, h.Config()); err != nil {
+		t.Fatalf("SaveAtomic config: %v", err)
+	}
+	loaded, err := appcfg.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load config: %v", err)
+	}
+	hRestart := newStubSessionsHost(false)
+	hRestart.cfg = loaded.Config
+	hRestart.dataDir = tmp
+	mRestart := New()
+	if err := mRestart.Init(hRestart); err != nil {
+		t.Fatalf("mRestart.Init: %v", err)
+	}
+	defer func() { _ = mRestart.Shutdown(context.Background()) }()
+	if mRestart.ReaderViewMode() != sessions.ReaderViewFull {
+		t.Fatalf("persisted ReaderViewMode after TOML reload = %q, want %q", mRestart.ReaderViewMode(), sessions.ReaderViewFull)
+	}
+
+	// 6. Zero reactivity violations across full flow.
+	if got := tt.Untracked(); len(got) > 0 {
+		t.Fatalf("unexpected Untracked signal reads: %v", got)
+	}
+	if got := tt.OwnedWrites(); len(got) > 0 {
+		t.Fatalf("unexpected OwnedWrites: %v", got)
+	}
+	if got := tt.StaticEffects(); len(got) > 0 {
+		t.Fatalf("unexpected StaticEffects: %v", got)
+	}
+}
+
+func TestSessionsReaderReviewFixesVirtualizationSecurityAndIsolation(t *testing.T) {
+	ui.TakeTurn(t)
+	prevLocale := i18n.Active()
+	t.Cleanup(func() { i18n.SetActive(prevLocale) })
+	i18n.SetActive("zh-Hans")
+
+	t.Run("redacted_thinking_slash_command_summary_only_and_search_expand_isolation", func(t *testing.T) {
+		h := newStubSessionsHost(false)
+		h.locale = "zh-Hans"
+		h.dataDir = t.TempDir()
+
+		meta := sessions.SessionMeta{
+			Key: "windows:claude:review-1", AgentID: "claude", AgentName: "Claude Code",
+			EnvID: "windows", EnvLabel: "Windows 11", SessionID: "review-1", Title: "Review edge cases",
+			LastActiveAt: time.Now().UnixMilli(), Format: "jsonl",
+		}
+		longSummary := "CODEX_LONG_SUMMARY_PREFIX_1234567890_AND_TAIL_MARKER_888"
+		detail := sessions.SessionDetail{
+			Meta: meta,
+			Messages: []sessions.SessionMessage{
+				// #3: Claude user slash command stored as Role:"user" + BlockEvent.
+				{ID: "cmd1", Role: "user", Blocks: []sessions.SessionBlock{{Type: sessions.BlockEvent, Text: "/review check payment"}}},
+				// #2 & #6 & #9: Redacted thinking with secret payload, summary-only thinking, and two tool calls.
+				{
+					ID: "a1", Role: "assistant",
+					Blocks: []sessions.SessionBlock{
+						{Type: sessions.BlockThinking, Redacted: true, Text: "SECRET_REDACTED_CIPHER_PAYLOAD"},
+						{Type: sessions.BlockThinking, Summary: longSummary, Text: ""},
+						{Type: sessions.BlockToolCall, CallID: "c1", ToolName: "Read", ToolKind: sessions.ToolRead, Title: "alpha.go", InputPreview: "ALPHA_INPUT"},
+						{Type: sessions.BlockToolCall, CallID: "c2", ToolName: "Bash", ToolKind: sessions.ToolShell, Title: "beta_tool_target", InputPreview: "BETA_INPUT_TOKEN"},
+					},
+				},
+				// #10: Pure tool plain-text message (Cursor JSONL style) must render non-empty capsule.
+				{ID: "t1", Role: "tool", Blocks: []sessions.SessionBlock{{Type: sessions.BlockText, Text: "PURE_TOOL_PLAIN_TEXT_42"}}},
+				{ID: "a2", Role: "assistant", Blocks: []sessions.SessionBlock{{Type: sessions.BlockText, Text: "All checks reviewed."}}},
+			},
+		}
+
+		m := New()
+		if err := m.Init(h); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		defer func() { _ = m.Shutdown(context.Background()) }()
+		h.UpdateUI(func() {
+			m.sessionDetail = &detail
+			m.selectedSessionKey = meta.Key
+			m.sessionLoading = false
+			m.detailLoadedMeta = meta
+			m.detailLoadedValid = true
+			m.SetSessions([]sessions.SessionMeta{meta})
+			// Attempt to force-expand the redacted thinking block via state map: UI must still refuse to reveal payload.
+			m.expandedBlocks[fmt.Sprintf("%s-r1-b0", meta.Key)] = true
+			m.detailRev.Bump()
+		})
+
+		pal := uikit.PaletteFor(false)
+		tt := ui.NewTester(func() {
+			c := ui.Current()
+			c.SetMenuPresentation(ui.PopoverMenus)
+			c.SetTheme(uikit.BuildUIThemeWithOptions(pal, uikit.EffectiveUIFontFamilyForLocale(appcfg.FontRounded, "", "zh-Hans"), pal.FS(12)))
+			ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+				m.Render(pal)
+			})
+		}, 1280, 800)
+		defer tt.Close()
+		tt.SetLocale("zh-Hans")
+		tt.Frame()
+
+		// #3: User slash command must appear directly in default Dialogue view.
+		if _, ok := tt.Find("/review check payment"); !ok {
+			t.Fatal("expected user slash command visible in default dialogue view")
+		}
+		// #2: Redacted thinking payload must NEVER appear, even when searching for it.
+		h.UpdateUI(func() {
+			m.detailSearchOpen = true
+			m.detailSearch = "SECRET_REDACTED_CIPHER"
+			m.detailRev.Bump()
+		})
+		tt.Frame()
+		if _, ok := tt.Find("SECRET_REDACTED_CIPHER_PAYLOAD"); ok {
+			t.Fatal("redacted thinking payload leaked during search")
+		}
+
+		// #6: Searching summary-only thinking block must auto-expand and display full multi-line summary text.
+		h.UpdateUI(func() {
+			m.detailSearch = "TAIL_MARKER_888"
+			m.detailRev.Bump()
+		})
+		tt.Frame()
+		if _, ok := tt.Find(longSummary); !ok {
+			t.Fatal("expected full multi-line summary visible in expanded body for summary-only thinking block")
+		}
+
+		// #9: Toggling a filtered search block (Tool B originally at raw index 3, filtered to 0)
+		// must NOT pollute m.expandedBlocks or accidentally expand Thinking(1) in Full view.
+		h.UpdateUI(func() {
+			m.detailSearch = "BETA_INPUT_TOKEN"
+			m.detailRev.Bump()
+		})
+		tt.Frame()
+		betaRect, ok := tt.Find("beta_tool_target")
+		if !ok {
+			t.Fatal("expected beta_tool_target visible in search results")
+		}
+		// Collapse and re-expand inside search view.
+		tt.ClickAt(ui.Point{X: betaRect.X + betaRect.W/2, Y: betaRect.Y + betaRect.H/2})
+		tt.Frame()
+		tt.ClickAt(ui.Point{X: betaRect.X + betaRect.W/2, Y: betaRect.Y + betaRect.H/2})
+		tt.Frame()
+
+		// Clear search and switch to Full view: Thinking(1) must stay collapsed and redacted payload hidden.
+		h.UpdateUI(func() {
+			m.detailSearch = ""
+			m.detailSearchOpen = false
+			m.SetReaderViewMode(sessions.ReaderViewFull)
+		})
+		tt.Frame()
+		if _, ok := tt.Find("SECRET_REDACTED_CIPHER_PAYLOAD"); ok {
+			t.Fatal("redacted thinking payload leaked in full view")
+		}
+		if _, ok := tt.Find(longSummary); ok {
+			t.Fatal("summary-only thinking block at index 1 was erroneously expanded by search interaction")
+		}
+		if m.expandedBlocks[fmt.Sprintf("%s-r1-b3", meta.Key)] {
+			t.Fatal("temporary search toggle should not write into persistent expandedBlocks")
+		}
+
+		if got := tt.Untracked(); len(got) > 0 {
+			t.Fatalf("unexpected Untracked reads: %v", got)
+		}
+		if got := tt.OwnedWrites(); len(got) > 0 {
+			t.Fatalf("unexpected OwnedWrites: %v", got)
+		}
+		if got := tt.StaticEffects(); len(got) > 0 {
+			t.Fatalf("unexpected StaticEffects: %v", got)
+		}
+	})
+
+	t.Run("long_200_tool_capsule_virtualized_and_survives_live_append", func(t *testing.T) {
+		h := newStubSessionsHost(false)
+		h.locale = "zh-Hans"
+		h.dataDir = t.TempDir()
+
+		meta := sessions.SessionMeta{
+			Key: "windows:codex:long-200", AgentID: "codex", AgentName: "Codex CLI",
+			EnvID: "windows", EnvLabel: "Windows 11", SessionID: "long-200", Title: "Long tool chain",
+			LastActiveAt: time.Now().UnixMilli(), SourceSize: 100, SourceMtime: 100, Format: "jsonl",
+		}
+		msgs := make([]sessions.SessionMessage, 0, 402)
+		msgs = append(msgs, sessions.SessionMessage{
+			ID: "u1", Role: "user", Blocks: []sessions.SessionBlock{{Type: sessions.BlockText, Text: "Run 200 checks"}},
+		})
+		for i := 0; i < 200; i++ {
+			cid := fmt.Sprintf("call-%03d", i)
+			msgs = append(msgs,
+				sessions.SessionMessage{
+					ID: fmt.Sprintf("a-%03d", i), Role: "assistant",
+					Blocks: []sessions.SessionBlock{{Type: sessions.BlockToolCall, CallID: cid, ToolName: "Read", ToolKind: sessions.ToolRead, Title: fmt.Sprintf("file_%03d.go", i)}},
+				},
+				sessions.SessionMessage{
+					ID: fmt.Sprintf("tr-%03d", i), Role: "tool",
+					Blocks: []sessions.SessionBlock{{Type: sessions.BlockToolResult, CallID: cid, Status: "ok", OutputPreview: fmt.Sprintf("OUT_%03d", i)}},
+				},
+			)
+		}
+		detail := sessions.SessionDetail{Meta: meta, Messages: msgs}
+
+		m := New()
+		if err := m.Init(h); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		defer func() { _ = m.Shutdown(context.Background()) }()
+		h.UpdateUI(func() {
+			m.sessionDetail = &detail
+			m.selectedSessionKey = meta.Key
+			m.sessionLoading = false
+			m.detailLoadedMeta = meta
+			m.detailLoadedValid = true
+			m.SetSessions([]sessions.SessionMeta{meta})
+			m.detailRev.Bump()
+		})
+
+		pal := uikit.PaletteFor(false)
+		tt := ui.NewTester(func() {
+			c := ui.Current()
+			c.SetTheme(uikit.BuildUIThemeWithOptions(pal, uikit.EffectiveUIFontFamilyForLocale(appcfg.FontRounded, "", "zh-Hans"), pal.FS(12)))
+			ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+				m.Render(pal)
+			})
+		}, 1280, 800)
+		defer tt.Close()
+		tt.SetLocale("zh-Hans")
+		tt.Frame()
+
+		// #7: Expand 200-tool capsule -> flattened into 200 virtualized rows; only viewport rows mounted.
+		capRect, ok := tt.Find("200 次工具")
+		if !ok {
+			t.Fatal("expected 200-tool process capsule header")
+		}
+		tt.ClickAt(ui.Point{X: capRect.X + capRect.W/2, Y: capRect.Y + capRect.H/2})
+		tt.Frame()
+
+		tl := m.derivedDetailTimeline(m.sessionDetail)
+		if len(tl.Rows) != 202 { // u1 + capsule header + 200 flattened blocks
+			t.Fatalf("expected 202 virtualized rows, got %d", len(tl.Rows))
+		}
+		firstVis, lastVis := m.msgList.Visible()
+		mountedCount := lastVis - firstVis
+		if mountedCount <= 0 || mountedCount >= 40 {
+			t.Fatalf("expected virtualized viewport mounting (<40 rows out of 202), got Visible=(%d,%d) count=%d", firstVis, lastVis, mountedCount)
+		}
+		if _, ok := tt.Find("file_000.go"); !ok {
+			t.Fatal("expected first tool row file_000.go visible in viewport")
+		}
+		if _, ok := tt.Find("file_199.go"); ok {
+			t.Fatal("off-screen tool row file_199.go should not be mounted when scrolled at top")
+		}
+
+		// Expand file_000.go to reveal OUT_000.
+		f0Rect, _ := tt.Find("file_000.go")
+		tt.ClickAt(ui.Point{X: f0Rect.X + f0Rect.W/2, Y: f0Rect.Y + f0Rect.H/2})
+		tt.Frame()
+		out0Label := i18n.Tf("t_sessions_block_output_preview", i18n.Args{"content": "OUT_000"})
+		if _, ok := tt.Find(out0Label); !ok {
+			t.Fatal("expected OUT_000 visible after expanding file_000.go")
+		}
+
+		// #8: Live append tool #201 to the same active session -> capsule & file_000.go must stay expanded!
+		metaV2 := meta
+		metaV2.SourceSize = 200
+		metaV2.SourceMtime = 200
+		msgsV2 := append(append([]sessions.SessionMessage(nil), msgs...),
+			sessions.SessionMessage{
+				ID: "a-200", Role: "assistant",
+				Blocks: []sessions.SessionBlock{{Type: sessions.BlockToolCall, CallID: "call-200", ToolName: "Read", ToolKind: sessions.ToolRead, Title: "file_200.go"}},
+			},
+			sessions.SessionMessage{
+				ID: "tr-200", Role: "tool",
+				Blocks: []sessions.SessionBlock{{Type: sessions.BlockToolResult, CallID: "call-200", Status: "ok", OutputPreview: "OUT_200"}},
+			},
+		)
+		detailV2 := sessions.SessionDetail{Meta: metaV2, Messages: msgsV2}
+		h.UpdateUI(func() {
+			m.sessionDetail = &detailV2
+			m.detailLoadedMeta = metaV2
+			m.detailRev.Bump()
+		})
+		tt.Frame()
+
+		if _, ok := tt.Find("201 次工具"); !ok {
+			t.Fatal("expected updated capsule count '201 次工具' after live append")
+		}
+		if _, ok := tt.Find("file_000.go"); !ok {
+			t.Fatal("expanded capsule collapsed unexpectedly after live append")
+		}
+		if _, ok := tt.Find(out0Label); !ok {
+			t.Fatal("expanded tool block inside capsule collapsed unexpectedly after live append")
+		}
+		m.msgList.ScrollTo(151, style.Start)
+		tt.Frame()
+		for _, mode := range []sessions.ReaderViewMode{sessions.ReaderViewFull, sessions.ReaderViewDialogue} {
+			m.SetReaderViewMode(mode)
+			tt.Frame()
+			if _, ok := tt.Find("file_149.go"); !ok {
+				t.Fatalf("switch to %s lost the anchored tool", mode)
+			}
+		}
+		if got := tt.Untracked(); len(got) > 0 {
+			t.Fatalf("unexpected Untracked reads: %v", got)
+		}
+	})
+}
+
+func TestSessionDiffPathsSearchPageAndCopy(t *testing.T) {
+	ui.TakeTurn(t)
+	h := newStubSessionsHost(false)
+	m := New()
+	m.host = h
+	paths := []string{"one.go", "two.go", "three.go", "four.go", "five.go", "six.go", "last.go"}
+	block := sessions.SessionBlock{Type: sessions.BlockToolCall, Status: "ok", Title: "apply_patch",
+		Diff: &sessions.DiffSummary{Files: paths, FilePath: "one.go (+6 files)", Preview: "truncated"}}
+	meta := sessions.SessionMeta{Key: "windows:codex:paths"}
+	detail := &sessions.SessionDetail{Meta: meta, Messages: []sessions.SessionMessage{{Role: "assistant", Blocks: []sessions.SessionBlock{block}}}}
+	m.sessionDetail = detail
+	m.selectedSessionKey = meta.Key
+	m.readerViewMode = sessions.ReaderViewFull
+	m.expandedBlocks[meta.Key+"-r0-b0"] = true
+	tt := ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			m.renderSessionDetailPane(uikit.PaletteFor(false))
+		})
+	}, 1080, 680)
+	defer tt.Close()
+	tt.Frame()
+	click := func(label string) {
+		t.Helper()
+		r, ok := tt.Find(label)
+		if !ok {
+			t.Fatalf("missing %q", label)
+		}
+		tt.ClickAt(ui.Point{X: r.X + r.W/2, Y: r.Y + r.H/2})
+		tt.Frame()
+	}
+	if _, ok := tt.Find("last.go"); ok {
+		t.Fatal("last path should be on the second page")
+	}
+	click(i18n.T("t_codews_preview_next_page"))
+	if _, ok := tt.Find("last.go"); !ok {
+		t.Fatal("last path missing on second page")
+	}
+	click(i18n.T("t_codews_preview_prev_page"))
+	click(i18n.T("t_common_copy"))
+	m.SetReaderViewMode(sessions.ReaderViewDialogue)
+	m.detailSearch = "LAST.GO"
+	m.detailRev.Bump()
+	tt.Frame()
+	if _, ok := tt.Find("last.go"); !ok {
+		t.Fatal("path outside the preview not revealed by search")
+	}
+	click(i18n.T("t_common_copy"))
+	if len(h.copiedTexts) != 2 || h.copiedTexts[0] != "one.go" || h.copiedTexts[1] != "last.go" {
+		t.Fatalf("copied paths = %q", h.copiedTexts)
+	}
+}

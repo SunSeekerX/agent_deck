@@ -98,6 +98,41 @@ type AppUpdateStateChangedEvent struct {
 	Percent       int
 }
 
+// ReviewLoopChangedEvent 在编排任务状态、待审查计数或审查轮次变化时发布，
+// 驱动「对话 | 编排 | 定时」分段徽标与壳层状态联动刷新。
+type ReviewLoopChangedEvent struct {
+	TaskID         string
+	AttentionCount int
+}
+
+// AgentProgramHookEvent 在内置 /hook/<agent> 端点收到外部 CLI（AGY/Codex/Claude）
+// 按 AGENT_DECK_SESSION_ID 门控上报的生命周期 Hook 时发布。
+type AgentProgramHookEvent struct {
+	AgentID    string
+	SessionID  string
+	EventName  string // PreInvocation | PostInvocation | PreToolUse | PostToolUse | PermissionRequest | Stop | Interrupt | SessionStart | UserPromptSubmit
+	State      string // working | waiting | done | error | idle
+	ToolName   string
+	NativeID   string
+	WorkDir    string
+	Message    string
+	FullyIdle  bool
+	ReceivedAt time.Time
+}
+
+// TerminalProgramStatusEvent 在终端 OSC 7501/21337 捕获程序状态变化时广播，
+// 供编排模块与通知系统做跨模块事件驱动联动（零轮询）。
+type TerminalProgramStatusEvent struct {
+	SessionID string
+	AgentID   string
+	WorkDir   string
+	State     string // working | waiting | done | error | idle
+	Kind      string
+	Title     string
+	Message   string
+	At        time.Time
+}
+
 // DataStoreSnapshot 描述跨模块共享的只读应用目录与启动元数据。
 type DataStoreSnapshot struct {
 	DataDir        string

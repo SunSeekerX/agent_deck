@@ -77,10 +77,22 @@ type SessionMeta struct {
 
 // DiffSummary describes file change counts and preview snippet for a diff block.
 type DiffSummary struct {
-	FilePath string `json:"filePath"`
-	Added    int    `json:"added"`
-	Removed  int    `json:"removed"`
-	Preview  string `json:"preview,omitempty"`
+	FilePath string   `json:"filePath"`
+	Files    []string `json:"files,omitempty"`
+	Added    int      `json:"added"`
+	Removed  int      `json:"removed"`
+	Preview  string   `json:"preview,omitempty"`
+}
+
+// Paths returns recorded paths only. FilePath may be a display summary for multi-file patches.
+func (d *DiffSummary) Paths() []string {
+	if len(d.Files) > 0 {
+		return d.Files
+	}
+	if d.FilePath != "" {
+		return []string{d.FilePath}
+	}
+	return nil
 }
 
 // SessionBlock describes a single structured content block inside a session message.

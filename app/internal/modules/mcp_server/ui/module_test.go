@@ -224,11 +224,24 @@ func (p *stubAgentPort) OpenCustomConfigModal(int)                           {}
 
 func postMCPJSON(t *testing.T, url string, payload map[string]any) map[string]any {
 	t.Helper()
+	return postMCPJSONWithAuth(t, url, "", payload)
+}
+
+func postMCPJSONWithAuth(t *testing.T, url, bearerToken string, payload map[string]any) map[string]any {
+	t.Helper()
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp, err := http.Post(url, "application/json", bytes.NewReader(raw))
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("new request %s failed: %v", url, err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if bearerToken != "" {
+		req.Header.Set("Authorization", "Bearer "+bearerToken)
+	}
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("POST %s failed: %v", url, err)
 	}
@@ -603,5 +616,290 @@ func TestMCPServerLayerBoundaryAndNoHardcodedCJK(t *testing.T) {
 			}
 			return true
 		})
+	}
+}
+
+type stubReviewLoopMCPPort struct {
+	mu        sync.Mutex
+	submitted []string
+}
+
+func (s *stubReviewLoopMCPPort) MCPListTasks(_ context.Context) (any, error) {
+	return map[string]any{"tasks": []string{"task-dyn-1"}}, nil
+}
+
+func (s *stubReviewLoopMCPPort) MCPGetTask(_ context.Context, taskID string) (any, error) {
+	return map[string]any{"id": taskID}, nil
+}
+
+func (s *stubReviewLoopMCPPort) MCPSubmitForReview(_ context.Context, taskID string) (any, error) {
+	s.mu.Lock()
+	s.submitted = append(s.submitted, taskID)
+	s.mu.Unlock()
+	return map[string]any{"id": taskID, "status": "reviewing"}, nil
+}
+
+func (s *stubReviewLoopMCPPort) MCPListFindings(_ context.Context, taskID string, round int) (any, error) {
+	return map[string]any{"task_id": taskID, "round": round, "findings": []any{}}, nil
+}
+
+func (s *stubReviewLoopMCPPort) MCPRecordDecision(_ context.Context, taskID, decision string) (any, error) {
+	return map[string]any{"task_id": taskID, "decision": decision}, nil
+}
+
+func TestMCPServerDynamicReviewLoopBridgeAndHookEventBus(t *testing.T) {
+	prevLocale := i18n.Active()
+	defer i18n.SetActive(prevLocale)
+	i18n.SetActive("en")
+
+	h := newFakeMCPHost(t, false)
+	m := New()
+	if err := m.Init(h); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = m.Shutdown(context.Background())
+	})
+	if err := m.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	baseURL := "http://" + m.Addr()
+
+	// 0. Without a configured auth token, HTTP workflow_* tools and /hook/* fail closed.
+	unauthWorkflow := postMCPJSON(t, baseURL+"/mcp", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      0,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "workflow_list_tasks",
+			"arguments": map[string]any{},
+		},
+	})
+	rawUnauthWF, _ := json.Marshal(unauthWorkflow)
+	if !strings.Contains(string(rawUnauthWF), "workflow MCP tools require an auth token over HTTP") {
+		t.Fatalf("expected unauthenticated HTTP workflow_list_tasks to fail closed, got %s", string(rawUnauthWF))
+	}
+
+	unauthHookResp, err := http.Post(baseURL+"/hook/antigravity", "application/json", strings.NewReader(`{
+		"sessionId": "term-sess-7",
+		"eventName": "PreToolUse"
+	}`))
+	if err != nil {
+		t.Fatalf("POST /hook/antigravity (unauth) failed: %v", err)
+	}
+	_ = unauthHookResp.Body.Close()
+	if unauthHookResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("POST /hook/antigravity without server token status = %d, want 401", unauthHookResp.StatusCode)
+	}
+
+	// Configure a Bearer token on the running server.
+	const tok = "test_rl_hook_bearer_token"
+	m.ApplyAuthToken(tok)
+
+	// 1. Before ReviewLoopMCPPort is registered, authenticated workflow_list_tasks returns unavailable isError cleanly.
+	unwired := postMCPJSONWithAuth(t, baseURL+"/mcp", tok, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "workflow_list_tasks",
+			"arguments": map[string]any{},
+		},
+	})
+	rawUnwired, _ := json.Marshal(unwired)
+	if !strings.Contains(string(rawUnwired), `"isError":true`) || !strings.Contains(string(rawUnwired), "unavailable") {
+		t.Fatalf("expected unavailable isError=true before ReviewLoopMCPPort registration, got %s", string(rawUnwired))
+	}
+
+	// 2. Register ReviewLoopMCPPort AFTER Init() and Start(): dynamic lookup works immediately.
+	rlStub := &stubReviewLoopMCPPort{}
+	host.ProvideService[host.ReviewLoopMCPPort](h, rlStub)
+
+	wired := postMCPJSONWithAuth(t, baseURL+"/mcp", tok, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "workflow_submit_for_review",
+			"arguments": map[string]any{"task_id": "task-dyn-1"},
+		},
+	})
+	rawWired, _ := json.Marshal(wired)
+	if !strings.Contains(string(rawWired), "reviewing") {
+		t.Fatalf("expected dynamic ReviewLoopMCPPort submit result, got %s", string(rawWired))
+	}
+	rlStub.mu.Lock()
+	if len(rlStub.submitted) != 1 || rlStub.submitted[0] != "task-dyn-1" {
+		rlStub.mu.Unlock()
+		t.Fatalf("expected dynamic ReviewLoopMCPPort to receive task-dyn-1, got %v", rlStub.submitted)
+	}
+	rlStub.mu.Unlock()
+
+	// 3. Authenticated POST /hook/antigravity publishes host.AgentProgramHookEvent onto HostContext.Events().
+	var (
+		evMu sync.Mutex
+		evs  []host.AgentProgramHookEvent
+	)
+	unsub := uistore.Subscribe(h.Events(), func(ev host.AgentProgramHookEvent) {
+		evMu.Lock()
+		evs = append(evs, ev)
+		evMu.Unlock()
+	})
+	defer unsub()
+
+	hookReq, err := http.NewRequest(http.MethodPost, baseURL+"/hook/antigravity", strings.NewReader(`{
+		"sessionId": "term-sess-7",
+		"eventName": "PreToolUse",
+		"workDir": "/repo/app",
+		"payload": {"tool_name": "edit_file"}
+	}`))
+	if err != nil {
+		t.Fatalf("new /hook/antigravity request failed: %v", err)
+	}
+	hookReq.Header.Set("Content-Type", "application/json")
+	hookReq.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := http.DefaultClient.Do(hookReq)
+	if err != nil {
+		t.Fatalf("POST /hook/antigravity failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /hook/antigravity status = %d, want 200", resp.StatusCode)
+	}
+
+	evMu.Lock()
+	defer evMu.Unlock()
+	if len(evs) != 1 {
+		t.Fatalf("expected 1 AgentProgramHookEvent published, got %d", len(evs))
+	}
+	if evs[0].AgentID != "antigravity" || evs[0].SessionID != "term-sess-7" || evs[0].State != "working" || evs[0].ToolName != "edit_file" {
+		t.Fatalf("unexpected AgentProgramHookEvent: %+v", evs[0])
+	}
+}
+
+func TestMCPServerHookReceiverPortEnsureAndCoordFile(t *testing.T) {
+	prevLocale := i18n.Active()
+	defer i18n.SetActive(prevLocale)
+	i18n.SetActive("en")
+
+	h := newFakeMCPHost(t, false)
+	h.cfg.MCPServerListenAddr = ""
+	h.cfg.MCPServerAuthToken = ""
+
+	m := New()
+	if err := m.Init(h); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = m.Shutdown(context.Background())
+	})
+
+	hr, ok := host.LookupService[host.HookReceiverPort](h.Services())
+	if !ok || hr == nil {
+		t.Fatalf("expected host.HookReceiverPort registered in Init()")
+	}
+
+	wantCoord := filepath.Join(h.DataDir(), "hook_endpoint.json")
+	if got := hr.HookCoordFilePath(); got != wantCoord {
+		t.Fatalf("HookCoordFilePath() = %q, want %q", got, wantCoord)
+	}
+
+	// EnsureHookReceiver starts loopback server with generated 32-byte hex Bearer token and writes hook_endpoint.json.
+	coordPath, err := hr.EnsureHookReceiver()
+	if err != nil {
+		t.Fatalf("EnsureHookReceiver() failed: %v", err)
+	}
+	if coordPath != wantCoord {
+		t.Fatalf("EnsureHookReceiver() path = %q, want %q", coordPath, wantCoord)
+	}
+	if !m.Running() {
+		t.Fatalf("expected MCP/Hook receiver running after EnsureHookReceiver()")
+	}
+	tok := strings.TrimSpace(h.Config().MCPServerAuthToken)
+	if len(tok) != 64 {
+		t.Fatalf("expected 32-byte hex (64-char) generated Bearer token, got len=%d (%q)", len(tok), tok)
+	}
+
+	rawCoord, err := os.ReadFile(coordPath)
+	if err != nil {
+		t.Fatalf("read hook_endpoint.json: %v", err)
+	}
+	var coord struct {
+		Endpoint string `json:"endpoint"`
+		Token    string `json:"token"`
+	}
+	if err := json.Unmarshal(rawCoord, &coord); err != nil {
+		t.Fatalf("unmarshal hook_endpoint.json: %v (%s)", err, string(rawCoord))
+	}
+	if coord.Endpoint != "http://"+m.Addr() || coord.Token != tok {
+		t.Fatalf("hook_endpoint.json mismatch: got %+v, want endpoint=http://%s token=%q", coord, m.Addr(), tok)
+	}
+
+	// Calling EnsureHookReceiver again while running is idempotent.
+	firstAddr := m.Addr()
+	coordPath2, err := hr.EnsureHookReceiver()
+	if err != nil || coordPath2 != wantCoord || m.Addr() != firstAddr || h.Config().MCPServerAuthToken != tok {
+		t.Fatalf("second EnsureHookReceiver() changed state: path=%q addr=%q tok=%q err=%v", coordPath2, m.Addr(), h.Config().MCPServerAuthToken, err)
+	}
+
+	// Verify /hook/codex accepts the token from hook_endpoint.json and publishes AgentProgramHookEvent.
+	var (
+		evMu sync.Mutex
+		evs  []host.AgentProgramHookEvent
+	)
+	unsub := uistore.Subscribe(h.Events(), func(ev host.AgentProgramHookEvent) {
+		evMu.Lock()
+		evs = append(evs, ev)
+		evMu.Unlock()
+	})
+	defer unsub()
+
+	req, err := http.NewRequest(http.MethodPost, coord.Endpoint+"/hook/codex", strings.NewReader(`{
+		"sessionId": "ts-ensure-1",
+		"eventName": "PermissionRequest",
+		"payload": {"tool_name": "shell"}
+	}`))
+	if err != nil {
+		t.Fatalf("new hook request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-AgentDeck-Hook-Token", coord.Token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /hook/codex failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /hook/codex status = %d, want 200", resp.StatusCode)
+	}
+	evMu.Lock()
+	if len(evs) != 1 || evs[0].AgentID != "codex" || evs[0].SessionID != "ts-ensure-1" || evs[0].State != "waiting" {
+		evMu.Unlock()
+		t.Fatalf("unexpected hook event: %+v", evs)
+	}
+	evMu.Unlock()
+
+	// Also verify EnsureHookReceiver upgrades an already-running server that had no auth token.
+	h2 := newFakeMCPHost(t, false)
+	m2 := New()
+	if err := m2.Init(h2); err != nil {
+		t.Fatalf("Init m2: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = m2.Shutdown(context.Background())
+	})
+	if err := m2.Start(); err != nil {
+		t.Fatalf("Start m2: %v", err)
+	}
+	coord2, err := m2.EnsureHookReceiver()
+	if err != nil {
+		t.Fatalf("EnsureHookReceiver on running unauthenticated server failed: %v", err)
+	}
+	if len(strings.TrimSpace(h2.Config().MCPServerAuthToken)) != 64 {
+		t.Fatalf("expected generated 64-char token on running server, got %q", h2.Config().MCPServerAuthToken)
+	}
+	rawCoord2, err := os.ReadFile(coord2)
+	if err != nil || !strings.Contains(string(rawCoord2), h2.Config().MCPServerAuthToken) {
+		t.Fatalf("expected refreshed hook_endpoint.json with token, raw=%q err=%v", string(rawCoord2), err)
 	}
 }

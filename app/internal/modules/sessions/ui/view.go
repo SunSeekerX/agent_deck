@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	appcfg "agent_deck/internal/core/config"
 	envscan "agent_deck/internal/core/env"
 	"agent_deck/internal/core/host"
 	"agent_deck/internal/core/uikit"
@@ -53,18 +54,14 @@ type sessionViewDerived struct {
 	topProjectOptions []sessionProjectOption
 }
 
-type detailMsgsMemoKey struct {
-	sessionKey       string
-	detailPtr        *sessions.SessionDetail
-	msgCount         int
-	showInjectedMsgs bool
-	detailSearch     string
-}
-
-type detailMsgsDerived struct {
-	baseVisible []sessions.SessionMessage
-	visibleMsgs []sessions.SessionMessage
-	detailQuery string
+type detailTimelineMemoKey struct {
+	sessionKey        string
+	detailPtr         *sessions.SessionDetail
+	msgCount          int
+	viewMode          sessions.ReaderViewMode
+	showInjectedMsgs  bool
+	detailSearch      string
+	expandedGroupsRev uint64
 }
 
 type markdownOptsMemoKey struct {
@@ -93,11 +90,11 @@ type sessionListRowItem struct {
 type sessionMsgRowItem struct {
 	rowKey            string
 	sessKey           string
-	idx               int
-	msg               sessions.SessionMessage
+	row               sessions.ReaderRow
 	searchHighlighted bool
 	timeZone          string
 	relTimeBucket     uint64
+	locale            string
 }
 
 func (m *Module) syncHostQuery() {
@@ -395,6 +392,7 @@ type sessionDetailHeaderKey struct {
 	detailPtr          *sessions.SessionDetail
 	noteEditingKey     string
 	showInjected       bool
+	viewMode           sessions.ReaderViewMode
 	detailMetaExpanded bool
 	outlineExpanded    bool
 	activeTurnIdx      int
@@ -1272,6 +1270,26 @@ func (m *Module) renderSessionDetailPane(p uikit.Palette) {
 				detailSearchSig.Set(v)
 			}
 		})
+		viewModeSig := ui.NewSignal(readerViewModeIndex(m.ReaderViewMode()))
+		ui.Watch(func() int {
+			_ = m.detailRev.Get()
+			return readerViewModeIndex(m.ReaderViewMode())
+		}, func(v, _ int) {
+			if viewModeSig.Peek() != v {
+				viewModeSig.Set(v)
+			}
+		})
+		firstViewModeWatch := true
+		ui.Watch(viewModeSig.Get, func(v, _ int) {
+			if firstViewModeWatch {
+				firstViewModeWatch = false
+				return
+			}
+			target := readerViewModeFromIndex(v)
+			if target != m.ReaderViewMode() {
+				m.SetReaderViewMode(target)
+			}
+		})
 
 		var (
 			searchInput *ui.TextInputElement
@@ -1279,7 +1297,7 @@ func (m *Module) renderSessionDetailPane(p uikit.Palette) {
 		)
 
 		// Content-first compact reader header:
-		// Row 1 (stable outer scope): [Focus/Show List] + [Resume] [Search] [Details] [More ▾]
+		// Row 1 (stable outer scope): [Focus/Show List] [Dialogue|Full] + [Resume] [Search] [Details] [More ▾]
 		// Row 2 (dynamic metadata strip): Agent + Env + single-line title (+ optional note / collapsible details drawer)
 		ui.Column().Selectable().Style(
 			style.Width(style.Fill), style.Padding(8, 12, 8, 12), style.Gap(6),
@@ -1308,6 +1326,24 @@ func (m *Module) renderSessionDetailPane(p uikit.Palette) {
 						m.layoutRev.Bump()
 					},
 				)
+
+				ui.DynamicOn(func() string {
+					m.detailRev.Track()
+					return m.effectiveLocale()
+				}, func(_ string) {
+					seg := uikit.RenderSegmented(p, viewModeSig,
+						i18n.T("t_sessions_view_dialogue"),
+						i18n.T("t_sessions_view_full"),
+					)
+					seg.Key("sess-view-mode-seg").Style(style.NoShrink(true), style.Padding(2))
+					for i := 0; i < 2; i++ {
+						seg.Choice(i).Style(
+							style.MinHeight(22),
+							style.Padding(2, 8),
+							style.FontSize(p.FS(11.5)),
+						)
+					}
+				})
 
 				ui.Spacer()
 
@@ -1536,6 +1572,7 @@ func (m *Module) renderSessionDetailPane(p uikit.Palette) {
 					detailPtr:          m.sessionDetail,
 					noteEditingKey:     m.noteEditingKey,
 					showInjected:       m.showInjectedMsgs,
+					viewMode:           m.ReaderViewMode(),
 					detailMetaExpanded: m.detailMetaExpanded,
 					outlineExpanded:    m.outlineExpanded,
 					activeTurnIdx:      m.activeTurnIdx,
@@ -1715,7 +1752,7 @@ func (m *Module) renderSessionDetailPane(p uikit.Palette) {
 										if detailSearchSig.Peek() != "" {
 											detailSearchSig.Set("")
 										}
-										target := visibleMessageIndexForRaw(detail.Messages, m.showInjectedMsgs, rawMsgIdx)
+										target := m.derivedDetailTimeline(detail).RowIndexForRawMessage(rawMsgIdx)
 										if msgList != nil && msgList.Valid() {
 											msgList.ScrollTo(target, style.Start)
 										}
@@ -1780,23 +1817,34 @@ func (m *Module) renderSessionDetailPane(p uikit.Palette) {
 					detailRev    uint64
 					q            string
 					showInjected bool
+					viewMode     sessions.ReaderViewMode
 				}
 				ui.DynamicOn(func() searchMetaKey {
-					return searchMetaKey{detailRev: m.detailRev.Get(), q: detailSearchSig.Get(), showInjected: m.showInjectedMsgs}
+					return searchMetaKey{
+						detailRev:    m.detailRev.Get(),
+						q:            detailSearchSig.Get(),
+						showInjected: m.showInjectedMsgs,
+						viewMode:     m.ReaderViewMode(),
+					}
 				}, func(_ searchMetaKey) {
 					if m.sessionDetail == nil {
 						return
 					}
-					msgsDerived := m.derivedDetailMessages(m.sessionDetail)
-					if msgsDerived.detailQuery != "" {
+					timeline := m.derivedDetailTimeline(m.sessionDetail)
+					if timeline.Query != "" {
 						bg, fg := p.AccentSoft, p.Accent
-						if len(msgsDerived.visibleMsgs) == 0 {
+						if timeline.MatchedMsgs == 0 {
 							bg, fg = p.WarningSoft, p.Warning
 						}
 						uikit.RenderBadge(p, bg, fg, i18n.Tf("t_sessions_in_search_matches", i18n.Args{
-							"matched": len(msgsDerived.visibleMsgs),
-							"total":   len(msgsDerived.baseVisible),
+							"matched": timeline.MatchedMsgs,
+							"total":   timeline.TotalPairedMsgs,
 						}))
+						if timeline.HiddenProcessHits > 0 {
+							uikit.RenderBadge(p, p.CyanSoft, p.Cyan, i18n.Tf("t_sessions_in_search_proc_hits", i18n.Args{
+								"count": timeline.HiddenProcessHits,
+							}))
+						}
 						uikit.RenderPillButton(p, "sess-in-search-clear", uikit.IconClose, i18n.T("t_sessions_in_search_clear"), false, func() {
 							m.detailSearch = ""
 							detailSearchSig.Set("")
@@ -1819,7 +1867,7 @@ func (m *Module) renderSessionDetailPane(p uikit.Palette) {
 			if m.sessionDetail == nil {
 				return true
 			}
-			return len(m.derivedDetailMessages(m.sessionDetail).visibleMsgs) == 0
+			return len(m.derivedDetailTimeline(m.sessionDetail).Rows) == 0
 		}, func() {
 			m.msgList = nil
 			ui.Column().Style(style.Grow(1), style.Align(style.Center), style.Justify(style.Center)).Children(func() {
@@ -1845,25 +1893,44 @@ func (m *Module) renderSessionDetailPane(p uikit.Palette) {
 					return nil
 				}
 				d := m.sessionDetail
-				msgsDerived := m.derivedDetailMessages(d)
+				timeline := m.derivedDetailTimeline(d)
 				tz := m.cfg().NormalizedTimeZone()
 				tb := m.relTimeBucket
-				out := make([]sessionMsgRowItem, len(msgsDerived.visibleMsgs))
-				for i, msg := range msgsDerived.visibleMsgs {
+				loc := m.effectiveLocale()
+				out := make([]sessionMsgRowItem, len(timeline.Rows))
+				for i, row := range timeline.Rows {
+					rk := fmt.Sprintf("%s-%s-%s-%s", d.Meta.Key, timeline.Mode, row.Key, timeline.Query)
+					if row.Kind == sessions.ReaderRowProcessGroup && row.ProcessGroup != nil {
+						st := row.ProcessGroup.Stats
+						rk = fmt.Sprintf("%s-%d-%d-%d-%d-%d-%d-%d-%t-%s", rk,
+							st.ToolCalls, st.EditedFiles, st.LinesAdded, st.LinesRemoved,
+							st.ThinkingBlocks, st.SystemEvents, st.ErrorCount, st.Interrupted, loc)
+					}
 					out[i] = sessionMsgRowItem{
-						rowKey:            fmt.Sprintf("%s-%d-%s", d.Meta.Key, i, msgsDerived.detailQuery),
+						rowKey:            rk,
 						sessKey:           d.Meta.Key,
-						idx:               i,
-						msg:               msg,
-						searchHighlighted: msgsDerived.detailQuery != "",
+						row:               row,
+						searchHighlighted: timeline.Query != "",
 						timeZone:          tz,
 						relTimeBucket:     tb,
+						locale:            loc,
 					}
 				}
 				return out
 			}
 			msgList = ui.List(msgRows, func(it sessionMsgRowItem) string { return it.rowKey }, func(it sessionMsgRowItem, _ ui.ListRow) {
-				m.renderSessionMessageCard(p, it.sessKey, it.idx, it.msg, it.searchHighlighted)
+				switch it.row.Kind {
+				case sessions.ReaderRowProcessGroup:
+					if it.row.ProcessGroup != nil {
+						m.renderSessionProcessGroupHeader(p, it.sessKey, it.row.ProcessGroup)
+					}
+				case sessions.ReaderRowProcessBlock:
+					if it.row.ProcessItem != nil {
+						m.renderSessionProcessBlockRow(p, it.sessKey, it.row.ProcessItem)
+					}
+				default:
+					m.renderSessionMessageCard(p, it.sessKey, it.row, it.searchHighlighted)
+				}
 			}).KeepOffset(true)
 			msgList.Key("sess-msg-list").Style(style.Grow(1), style.MinHeight(0), style.Padding(12, 16), style.Gap(10))
 			m.msgList = msgList
@@ -1871,7 +1938,138 @@ func (m *Module) renderSessionDetailPane(p uikit.Palette) {
 	})
 }
 
-func (m *Module) renderSessionMessageCard(p uikit.Palette, sessKey string, idx int, msg sessions.SessionMessage, searchHighlighted bool) {
+func (m *Module) toggleProcessGroup(sessKey, groupID string) {
+	if m.expandedGroups == nil {
+		m.expandedGroups = make(map[string]bool)
+	}
+	groupKey := sessKey + ":" + groupID
+	if m.expandedGroups[groupKey] {
+		delete(m.expandedGroups, groupKey)
+	} else {
+		m.expandedGroups[groupKey] = true
+	}
+	m.expandedGroupsRev++
+	if m.msgList != nil && m.msgList.Valid() {
+		m.msgList.HoldPlace()
+	}
+	m.detailRev.Bump()
+}
+
+func (m *Module) renderSessionProcessGroupHeader(p uikit.Palette, sessKey string, grp *sessions.ReaderProcessGroup) {
+	groupKey := sessKey + ":" + grp.ID
+	stats := grp.Stats
+
+	var parts []string
+	if stats.ToolCalls > 0 {
+		parts = append(parts, i18n.Tn("t_sessions_proc_tools", stats.ToolCalls, nil))
+	}
+	if stats.EditedFiles > 0 {
+		parts = append(parts, i18n.Tn("t_sessions_proc_files", stats.EditedFiles, nil))
+	}
+	if stats.ThinkingBlocks > 0 {
+		parts = append(parts, i18n.Tn("t_sessions_proc_thinking", stats.ThinkingBlocks, nil))
+	}
+	if stats.SystemEvents > 0 && (len(parts) == 0 || (stats.ToolCalls == 0 && stats.ThinkingBlocks == 0)) {
+		parts = append(parts, i18n.Tn("t_sessions_proc_events", stats.SystemEvents, nil))
+	}
+	if len(parts) == 0 && len(grp.Items) > 0 {
+		parts = append(parts, i18n.Tn("t_sessions_proc_events", len(grp.Items), nil))
+	}
+	summaryText := strings.Join(parts, " · ")
+
+	dotCol := p.TextMuted.Alpha(0.6)
+	if stats.ErrorCount > 0 {
+		dotCol = p.Danger
+	} else if stats.Interrupted {
+		dotCol = p.Warning
+	} else if stats.EditedFiles > 0 {
+		dotCol = p.Accent
+	} else if stats.ToolCalls > 0 {
+		dotCol = p.Cyan
+	} else if stats.ThinkingBlocks > 0 {
+		dotCol = p.Purple
+	}
+
+	isExpanded := func() bool {
+		_ = m.detailRev.Get()
+		return m.expandedGroups[groupKey]
+	}
+
+	hdr := ui.ButtonBase().Key("pgrp-btn-"+groupKey).Style(
+		style.Width(style.Fill), style.Padding(5, 10), style.Radius(9),
+		style.Align(style.Center), style.Gap(7), style.Cursor(style.CursorPointer),
+		style.BorderWidth(1), uikit.ControlMotion,
+		style.Background(func() style.Color {
+			if isExpanded() {
+				return p.SurfaceSub
+			}
+			return p.SurfaceSub.Alpha(0.72)
+		}),
+		style.BorderColor(func() style.Color {
+			if isExpanded() {
+				return p.Border
+			}
+			return style.Transparent
+		}),
+		style.Hover(style.Background(p.CardHover), style.BorderColor(p.Border)),
+	).Label(i18n.T("t_sessions_proc_summary_aria"))
+	hdr.Children(func() {
+		ui.Show(isExpanded, func() {
+			ui.Icon(uikit.IconChevronDown).Style(uikit.SizeAttr(11, 11), style.TextColor(p.TextMuted), style.NoShrink(true))
+		}, func() {
+			ui.Icon(uikit.IconChevronRight).Style(uikit.SizeAttr(11, 11), style.TextColor(p.TextMuted), style.NoShrink(true))
+		})
+		ui.Box().Style(uikit.SizeAttr(6, 6), style.Radius(99), style.Background(dotCol), style.NoShrink(true))
+		if summaryText != "" {
+			ui.Text(summaryText).Style(
+				style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(500))),
+				style.FontFeatures("tnum"), style.TextColor(p.TextSecondary),
+				style.SingleLine(true), style.MinWidth(0), style.Shrink(1),
+			)
+		}
+		if stats.LinesAdded > 0 || stats.LinesRemoved > 0 {
+			ui.Row().Style(style.Align(style.Center), style.Gap(4), style.NoShrink(true)).Direction(ui.LeftToRight).Children(func() {
+				if stats.LinesAdded > 0 {
+					ui.Textf("+%d", stats.LinesAdded).Style(style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(600))), style.FontFeatures("tnum"), style.TextColor(p.Success), style.NoShrink(true))
+				}
+				if stats.LinesRemoved > 0 {
+					ui.Textf("-%d", stats.LinesRemoved).Style(style.FontSize(p.FS(11)), style.FontWeight(style.Weight(p.FW(600))), style.FontFeatures("tnum"), style.TextColor(p.Danger), style.NoShrink(true))
+				}
+			})
+		}
+		ui.Spacer()
+		if stats.ErrorCount > 0 {
+			uikit.RenderBadge(p, p.DangerSoft, p.Danger, i18n.Tf("t_sessions_proc_errors", i18n.Args{"count": stats.ErrorCount}))
+		}
+		if stats.Interrupted {
+			uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.T("t_sessions_proc_interrupted"))
+		}
+	})
+	hdr.OnClick(func() {
+		m.toggleProcessGroup(sessKey, grp.ID)
+	})
+}
+
+// renderSessionProcessBlockRow 将展开的过程胶囊内的单个过程块渲染为外层虚拟列表的独立行，
+// 避免长工具调用链路（200+ 步）在单行内同步构建全部控件。
+func (m *Module) renderSessionProcessBlockRow(p uikit.Palette, sessKey string, item *sessions.ReaderProcessItem) {
+	blkKey := fmt.Sprintf("%s-r%d-b%d", sessKey, item.RawMsgIdx, item.RawBlockIdx)
+	padBottom := float32(0)
+	if item.IsLast {
+		padBottom = 4
+	}
+	ui.Column().Key("pblk-"+blkKey).Selectable().Style(
+		style.Width(style.Fill),
+		style.Padding(style.Pad(0, 0, padBottom, 12).Logical()),
+		style.BorderColor(p.Divider),
+		style.BorderWidth(style.Pad(0, 0, 0, 2).Logical()),
+	).Children(func() {
+		m.renderSessionBlock(p, blkKey, item.Role, item.Block, false, true)
+	})
+}
+
+func (m *Module) renderSessionMessageCard(p uikit.Palette, sessKey string, row sessions.ReaderRow, searchHighlighted bool) {
+	msg := row.Message
 	isUser := msg.Role == "user"
 	cardBg := p.Card
 	borderCol := p.Border
@@ -1896,12 +2094,12 @@ func (m *Module) renderSessionMessageCard(p uikit.Palette, sessKey string, idx i
 		borderCol = p.Warning
 	}
 
-	ui.Column().Key(fmt.Sprintf("msg-%s-%d", sessKey, idx)).Selectable().Style(style.Width(style.Fill), style.Padding(12, 14), style.Gap(8), style.Radius(11), style.Background(cardBg), style.BorderWidth(1), style.BorderColor(borderCol)).Children(func() {
-		ui.Row().Style(style.Align(style.Center), style.Gap(8)).Children(func() {
+	ui.Column().Key(fmt.Sprintf("msg-%s-%s", sessKey, row.Key)).Selectable().Style(style.Width(style.Fill), style.Padding(12, 14), style.Gap(8), style.Radius(11), style.Background(cardBg), style.BorderWidth(1), style.BorderColor(borderCol)).Children(func() {
+		ui.Row().Style(style.Align(style.Center), style.Gap(6), style.Wrap(true)).Children(func() {
 
 			ui.Text(roleLabel).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(700))), style.TextColor(roleCol), style.SingleLine(true), style.NoShrink(true))
 			if searchHighlighted {
-				uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.T("t_sessions_in_search_badge_match"))
+				m.renderSearchMatchBadges(p, row.SearchMatchKind)
 			}
 			if msg.TurnID != "" {
 				uikit.RenderBadge(p, p.SurfaceSub, p.TextMuted, msg.TurnID)
@@ -1921,15 +2119,27 @@ func (m *Module) renderSessionMessageCard(p uikit.Palette, sessKey string, idx i
 
 		if len(msg.Blocks) == 0 && strings.TrimSpace(msg.PlainText) != "" {
 			if isUser {
-
 				ui.Text(msg.PlainText).Selectable().Style(style.FontSize(p.FS(13)), style.TextColor(p.Text))
+			} else if msg.Role == "tool" {
+				ui.Box().Selectable().Style(style.Width(style.Fill), style.Padding(8, 10), style.Radius(8), style.Background(p.CodeBg), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
+					ui.Text(msg.PlainText).Selectable().Style(style.FontSize(p.FS(11.5)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.Text)).Direction(ui.LeftToRight)
+				})
 			} else {
 				markdown.View(msg.PlainText, m.markdownOptions(p))
 			}
 		} else {
+			persistExpand := !searchHighlighted
 			for bi, blk := range msg.Blocks {
-				blkKey := fmt.Sprintf("%s-%d-%d", sessKey, idx, bi)
-				m.renderSessionBlock(p, blkKey, isUser, blk)
+				rawBlkIdx := bi
+				if bi < len(row.RawBlockIndices) {
+					rawBlkIdx = row.RawBlockIndices[bi]
+				}
+				blkKey := fmt.Sprintf("%s-r%d-b%d", sessKey, row.RawMsgStartIdx, rawBlkIdx)
+				if searchHighlighted {
+					blkKey = fmt.Sprintf("%s-s%d-b%d", sessKey, row.RawMsgStartIdx, rawBlkIdx)
+				}
+				autoExp := row.AutoExpandBlocks != nil && row.AutoExpandBlocks[bi]
+				m.renderSessionBlock(p, blkKey, msg.Role, blk, autoExp, persistExpand)
 			}
 		}
 
@@ -1963,18 +2173,53 @@ func (m *Module) renderSessionMessageCard(p uikit.Palette, sessKey string, idx i
 	})
 }
 
-func (m *Module) renderSessionBlock(p uikit.Palette, key string, isUser bool, blk sessions.SessionBlock) {
+func (m *Module) renderSearchMatchBadges(p uikit.Palette, kind sessions.ReaderSearchMatchKind) {
+	if !kind.HasProcessHit() || kind&sessions.SearchMatchDialogue != 0 {
+		uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.T("t_sessions_in_search_badge_match"))
+	}
+	if kind&sessions.SearchMatchTool != 0 {
+		uikit.RenderBadge(p, p.CyanSoft, p.Cyan, i18n.T("t_sessions_in_search_hit_tool"))
+	}
+	if kind&sessions.SearchMatchOutput != 0 {
+		uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.T("t_sessions_in_search_hit_output"))
+	}
+	if kind&sessions.SearchMatchThinking != 0 {
+		uikit.RenderBadge(p, p.PurpleSoft, p.Purple, i18n.T("t_sessions_in_search_hit_thinking"))
+	}
+	if kind&sessions.SearchMatchSystem != 0 {
+		uikit.RenderBadge(p, p.SurfaceSub, p.TextSecondary, i18n.T("t_sessions_in_search_hit_system"))
+	}
+}
+
+func (m *Module) renderSessionBlock(p uikit.Palette, key string, role string, blk sessions.SessionBlock, autoExpand bool, persistExpand bool) {
 	switch blk.Type {
 	case sessions.BlockText:
-		if isUser {
-
+		switch role {
+		case "user":
 			ui.Text(blk.Text).Selectable().Style(style.FontSize(p.FS(13)), style.TextColor(p.Text))
-		} else {
+		case "tool":
+			ui.Box().Selectable().Style(style.Width(style.Fill), style.Padding(8, 10), style.Radius(8), style.Background(p.CodeBg), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
+				ui.Text(blk.Text).Selectable().Style(style.FontSize(p.FS(11.5)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.Text)).Direction(ui.LeftToRight)
+			})
+		case "system":
+			ui.Text(blk.Text).Selectable().Style(style.FontSize(p.FS(12)), style.TextColor(p.TextSecondary))
+		default:
 			markdown.View(blk.Text, m.markdownOptions(p))
 		}
 
 	case sessions.BlockThinking:
-		expSig := ui.NewSignal(m.expandedBlocks[key])
+		hasSummary := strings.TrimSpace(blk.Summary) != ""
+		hasText := strings.TrimSpace(blk.Text) != ""
+		canExpand := !blk.Redacted && (hasText || hasSummary)
+		initExp := false
+		if canExpand {
+			if persistExpand {
+				initExp = m.expandedBlocks[key] || autoExpand
+			} else {
+				initExp = autoExpand
+			}
+		}
+		expSig := ui.NewSignal(initExp)
 
 		ui.Column().Selectable().Style(style.Width(style.Fill), style.Padding(8, 10), style.Gap(6), style.Radius(8), style.Background(p.PurpleSoft), style.BorderWidth(1), style.BorderColor(p.Purple.Alpha(0.28))).Children(func() {
 			hdr := ui.ButtonBase().Key("thk-"+key).Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(6), style.Cursor(style.CursorPointer)).Label(i18n.T("t_sessions_block_toggle_thinking_aria"))
@@ -1987,29 +2232,40 @@ func (m *Module) renderSessionBlock(p uikit.Palette, key string, isUser bool, bl
 				title := i18n.T("t_sessions_block_thinking")
 				if blk.Redacted {
 					title = i18n.T("t_sessions_block_thinking_redacted")
-				} else if blk.Summary != "" {
+				} else if hasSummary {
 					title = i18n.Tf("t_sessions_block_thinking_summary", i18n.Args{"summary": blk.Summary})
 				}
 
 				ui.Text(title).Style(style.FontSize(p.FS(11.5)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Purple), style.Grow(1), style.SingleLine(true))
 			})
 			hdr.OnClick(func() {
-				if !blk.Redacted {
+				if canExpand {
 					next := !expSig.Peek()
-					m.expandedBlocks[key] = next
+					if persistExpand {
+						m.expandedBlocks[key] = next
+					}
 					expSig.Set(next)
 				}
 			})
 
 			ui.Show(func() bool {
-				return expSig.Get() && blk.Text != ""
+				return !blk.Redacted && expSig.Get() && (hasText || hasSummary)
 			}, func() {
-				ui.Text(blk.Text).Selectable().Style(style.FontSize(p.FS(12)), style.TextColor(p.TextSecondary))
+				if hasSummary {
+					ui.Text(blk.Summary).Selectable().Style(style.FontSize(p.FS(12)), style.FontWeight(style.Weight(p.FW(600))), style.TextColor(p.Text))
+				}
+				if hasText {
+					ui.Text(blk.Text).Selectable().Style(style.FontSize(p.FS(12)), style.TextColor(p.TextSecondary))
+				}
 			})
 		})
 
 	case sessions.BlockToolCall, sessions.BlockToolResult, sessions.BlockDiff:
-		expSig := ui.NewSignal(m.expandedBlocks[key])
+		initExp := autoExpand
+		if persistExpand {
+			initExp = m.expandedBlocks[key] || autoExpand
+		}
+		expSig := ui.NewSignal(initExp)
 		kindLabel := strings.ToUpper(string(blk.ToolKind))
 		if kindLabel == "" {
 			if blk.Type == sessions.BlockDiff || blk.Diff != nil {
@@ -2043,11 +2299,15 @@ func (m *Module) renderSessionBlock(p uikit.Palette, key string, isUser bool, bl
 				}
 				if blk.Status == "error" {
 					uikit.RenderBadge(p, p.DangerSoft, p.Danger, i18n.T("t_sessions_block_error_badge"))
+				} else if blk.Status == "interrupted" {
+					uikit.RenderBadge(p, p.WarningSoft, p.Warning, i18n.T("t_sessions_block_interrupted_badge"))
 				}
 			})
 			hdr.OnClick(func() {
 				next := !expSig.Peek()
-				m.expandedBlocks[key] = next
+				if persistExpand {
+					m.expandedBlocks[key] = next
+				}
 				expSig.Set(next)
 			})
 
@@ -2055,8 +2315,8 @@ func (m *Module) renderSessionBlock(p uikit.Palette, key string, isUser bool, bl
 				if blk.Detail != "" {
 					ui.Text(blk.Detail).Style(style.FontSize(p.FS(11.5)), style.TextColor(p.TextSecondary))
 				}
-				if blk.Diff != nil && (blk.Diff.FilePath != "" || strings.TrimSpace(blk.Diff.Preview) != "") {
-					m.renderSessionDiffBlock(p, key, blk.Diff)
+				if blk.Diff != nil {
+					m.renderSessionDiffBlock(p, key, blk)
 				}
 				if blk.InputPreview != "" {
 					ui.Text(i18n.Tf("t_sessions_block_input_preview", i18n.Args{"content": blk.InputPreview})).Selectable().Style(style.FontSize(p.FS(11.5)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoWeight())), style.TextColor(p.TextSecondary)).Direction(ui.LeftToRight)
@@ -2069,29 +2329,71 @@ func (m *Module) renderSessionBlock(p uikit.Palette, key string, isUser bool, bl
 
 	default:
 		if blk.Text != "" {
-
-			ui.Text(blk.Text).Selectable().Style(style.FontSize(p.FS(12)), style.TextColor(p.TextMuted))
+			if role == "user" && blk.Status == "" {
+				ui.Text(blk.Text).Selectable().Style(style.FontSize(p.FS(12.5)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoFW(600))), style.TextColor(p.Accent))
+				return
+			}
+			col := p.TextMuted
+			if blk.Status == "error" {
+				col = p.Danger
+			} else if blk.Status == "interrupted" {
+				col = p.Warning
+			}
+			ui.Text(blk.Text).Selectable().Style(style.FontSize(p.FS(12)), style.TextColor(col))
 		}
 	}
 }
 
-func (m *Module) renderSessionDiffBlock(p uikit.Palette, key string, diff *sessions.DiffSummary) {
-	if diff == nil {
+func (m *Module) renderSessionDiffBlock(p uikit.Palette, key string, blk sessions.SessionBlock) {
+	diff := blk.Diff
+	paths := diff.Paths()
+	// OpenCode 独立 patch 的预览本身就是路径清单。
+	showPreview := !(blk.Type == sessions.BlockDiff && len(diff.Files) > 0) && strings.TrimSpace(diff.Preview) != ""
+	if len(paths) == 0 && !showPreview {
 		return
+	}
+	if q := strings.ToLower(strings.TrimSpace(m.detailSearch)); q != "" && len(paths) > 1 {
+		var matches []string
+		for _, path := range paths {
+			if strings.Contains(strings.ToLower(path), q) {
+				matches = append(matches, path)
+			}
+		}
+		if len(matches) > 0 {
+			paths = matches
+		}
 	}
 
 	ui.Column().Key("sdiff-"+key).Selectable().Style(style.Width(style.Fill), style.Padding(8, 10), style.Gap(5), style.Radius(7), style.Background(p.Canvas), style.BorderWidth(1), style.BorderColor(p.Border)).Children(func() {
 
-		if strings.TrimSpace(diff.FilePath) != "" {
-			ui.Row().Style(style.Align(style.Center), style.Gap(6)).Children(func() {
-
-				ui.Icon(uikit.IconFile).Style(uikit.SizeAttr(12, 12), style.TextColor(p.Cyan), style.NoShrink(true))
-
-				ui.Text(diff.FilePath).Style(style.FontSize(p.FS(11)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoFW(600))), style.TextColor(p.Text), style.Grow(1), style.SingleLine(true)).Direction(ui.LeftToRight)
-				uikit.RenderCopyPillButton(p, "sdiff-path-"+key, i18n.T("t_common_copy"), i18n.T("t_sessions_diff_file_label"), diff.FilePath, m.copyToClipboard)
+		const pageSize = 6
+		renderPaths := func(start int) {
+			for i, path := range paths[start:min(start+pageSize, len(paths))] {
+				ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(6)).Children(func() {
+					ui.Icon(uikit.IconFile).Style(uikit.SizeAttr(12, 12), style.TextColor(p.Cyan), style.NoShrink(true))
+					ui.Text(path).Selectable().Style(style.FontSize(p.FS(11)), style.Font(p.Mono()), style.FontWeight(style.Weight(p.MonoFW(600))), style.TextColor(p.Text), style.Grow(1), style.MinWidth(0)).Direction(ui.LeftToRight)
+					uikit.RenderCopyPillButton(p, fmt.Sprintf("sdiff-path-%s-%d", key, start+i), i18n.T("t_common_copy"), i18n.T("t_sessions_diff_file_label"), path, m.copyToClipboard)
+				})
+			}
+		}
+		if len(paths) <= pageSize {
+			renderPaths(0)
+		} else {
+			offset := ui.NewSignal(0)
+			ui.DynamicOn(offset.Get, func(start int) {
+				renderPaths(start)
+				ui.Row().Style(style.Align(style.Center), style.Gap(6)).Children(func() {
+					if start > 0 {
+						uikit.RenderPillButton(p, "sdiff-prev-"+key, uikit.IconArrowUp, i18n.T("t_codews_preview_prev_page"), false, func() { offset.Set(start - pageSize) })
+					}
+					ui.Textf("%d–%d / %d", start+1, min(start+pageSize, len(paths)), len(paths)).Style(style.FontSize(p.FS(11)), style.TextColor(p.TextMuted))
+					if start+pageSize < len(paths) {
+						uikit.RenderPillButton(p, "sdiff-next-"+key, uikit.IconChevronDown, i18n.T("t_codews_preview_next_page"), false, func() { offset.Set(start + pageSize) })
+					}
+				})
 			})
 		}
-		if strings.TrimSpace(diff.Preview) == "" {
+		if !showPreview {
 			return
 		}
 		lines := strings.Split(strings.ReplaceAll(diff.Preview, "\r\n", "\n"), "\n")
@@ -2164,65 +2466,95 @@ func (m *Module) envForSessionMeta(meta sessions.SessionMeta) envscan.Environmen
 	return envscan.Environment{ID: meta.EnvID, Label: meta.EnvLabel, Kind: envscan.KindWindows}
 }
 
-func visibleMessageIndexForRaw(msgs []sessions.SessionMessage, showInjected bool, rawIdx int) int {
-	if len(msgs) == 0 {
-		return 0
+func readerViewModeIndex(mode sessions.ReaderViewMode) int {
+	if sessions.NormalizeReaderViewMode(string(mode)) == sessions.ReaderViewFull {
+		return 1
 	}
-	if showInjected {
-		if rawIdx < 0 {
-			return 0
-		}
-		if rawIdx >= len(msgs) {
-			return len(msgs) - 1
-		}
-		return rawIdx
-	}
-	vis := 0
-	lastVis := 0
-	for i, msg := range msgs {
-		if msg.Injected {
-			continue
-		}
-		if i >= rawIdx {
-			return vis
-		}
-		lastVis = vis
-		vis++
-	}
-	return lastVis
+	return 0
 }
 
-func (m *Module) derivedDetailMessages(detail *sessions.SessionDetail) detailMsgsDerived {
-	key := detailMsgsMemoKey{
-		sessionKey:       detail.Meta.Key,
-		detailPtr:        detail,
-		msgCount:         len(detail.Messages),
-		showInjectedMsgs: m.showInjectedMsgs,
-		detailSearch:     m.detailSearch,
+func readerViewModeFromIndex(idx int) sessions.ReaderViewMode {
+	if idx == 1 {
+		return sessions.ReaderViewFull
 	}
-	return m.detailMsgsMemo.Get(key, func() detailMsgsDerived {
-		baseVisible := make([]sessions.SessionMessage, 0, len(detail.Messages))
-		for _, msg := range detail.Messages {
-			if msg.Injected && !m.showInjectedMsgs {
-				continue
-			}
-			baseVisible = append(baseVisible, msg)
+	return sessions.ReaderViewDialogue
+}
+
+func (m *Module) loadReaderPrefsFromConfig() {
+	cfg := m.cfg()
+	sec, err := appcfg.DecodeSection[sessionsReaderConfig](&cfg, sessionsConfigSection)
+	if err != nil {
+		m.readerViewMode = sessions.ReaderViewDialogue
+		return
+	}
+	m.readerViewMode = sessions.NormalizeReaderViewMode(sec.ReaderViewMode)
+}
+
+// ReaderViewMode returns the active session conversation reader view mode.
+func (m *Module) ReaderViewMode() sessions.ReaderViewMode {
+	return sessions.NormalizeReaderViewMode(string(m.readerViewMode))
+}
+
+// SetReaderViewMode switches between dialogue and full reader view modes, preserves
+// the approximate scroll anchor, and persists the preference under [modules.sessions].
+func (m *Module) SetReaderViewMode(mode sessions.ReaderViewMode) {
+	next := sessions.NormalizeReaderViewMode(string(mode))
+	if m.readerViewMode == next {
+		return
+	}
+	anchorRawIdx := -1
+	if m.sessionDetail != nil && m.msgList != nil && m.msgList.Valid() {
+		curTimeline := m.derivedDetailTimeline(m.sessionDetail)
+		if firstVis, lastVis := m.msgList.Visible(); lastVis >= firstVis && firstVis > 0 && firstVis < len(curTimeline.Rows) {
+			anchorRawIdx = curTimeline.Rows[firstVis].RawMsgStartIdx
 		}
-		detailQuery := strings.ToLower(strings.TrimSpace(m.detailSearch))
-		visibleMsgs := baseVisible
-		if detailQuery != "" {
-			visibleMsgs = make([]sessions.SessionMessage, 0, len(baseVisible))
-			for _, msg := range baseVisible {
-				if matchesSessionMessageQuery(msg, detailQuery) {
-					visibleMsgs = append(visibleMsgs, msg)
+	}
+	m.readerViewMode = next
+	if m.host != nil && !m.isDemo() {
+		m.host.UpdateConfig(func(cfg *appcfg.Config) {
+			_ = appcfg.EncodeSection(cfg, sessionsConfigSection, sessionsReaderConfig{
+				ReaderViewMode: string(next),
+			})
+		})
+		m.host.SaveConfigAsync()
+	}
+	if anchorRawIdx >= 0 && m.sessionDetail != nil && m.msgList != nil && m.msgList.Valid() {
+		nextTimeline := m.derivedDetailTimeline(m.sessionDetail)
+		target := nextTimeline.RowIndexForRawMessage(anchorRawIdx)
+		m.msgList.ScrollTo(target, style.Start)
+	}
+	m.detailRev.Bump()
+}
+
+func (m *Module) derivedDetailTimeline(detail *sessions.SessionDetail) sessions.ReaderTimeline {
+	key := detailTimelineMemoKey{
+		sessionKey:        detail.Meta.Key,
+		detailPtr:         detail,
+		msgCount:          len(detail.Messages),
+		viewMode:          m.ReaderViewMode(),
+		showInjectedMsgs:  m.showInjectedMsgs,
+		detailSearch:      m.detailSearch,
+		expandedGroupsRev: m.expandedGroupsRev,
+	}
+	return m.detailTimelineMemo.Get(key, func() sessions.ReaderTimeline {
+		var expanded map[string]bool
+		if key.viewMode == sessions.ReaderViewDialogue && strings.TrimSpace(key.detailSearch) == "" && len(m.expandedGroups) > 0 {
+			prefix := key.sessionKey + ":"
+			for fullKey, on := range m.expandedGroups {
+				if on && strings.HasPrefix(fullKey, prefix) {
+					if expanded == nil {
+						expanded = make(map[string]bool)
+					}
+					expanded[strings.TrimPrefix(fullKey, prefix)] = true
 				}
 			}
 		}
-		return detailMsgsDerived{
-			baseVisible: baseVisible,
-			visibleMsgs: visibleMsgs,
-			detailQuery: detailQuery,
-		}
+		return sessions.BuildReaderTimeline(detail.Messages, sessions.ReaderTimelineOptions{
+			Mode:           key.viewMode,
+			ShowInjected:   key.showInjectedMsgs,
+			SearchQuery:    key.detailSearch,
+			ExpandedGroups: expanded,
+		})
 	})
 }
 

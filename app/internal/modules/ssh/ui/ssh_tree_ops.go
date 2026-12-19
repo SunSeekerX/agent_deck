@@ -592,18 +592,16 @@ func (a *Module) executeFolderBatchConnect(hosts []sshcore.HostProfile, mode str
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			perHostTimeout := h.EffectiveConnectTimeout() + 5*time.Second
-			dialCtx, dialCancel := context.WithTimeout(ctx, perHostTimeout)
-			defer dialCancel()
 
 			var (
 				lease *sshcore.Lease
 				err   error
 			)
 			if customDial != nil {
-				lease, err = customDial(dialCtx, h)
+				lease, err = customDial(ctx, h)
 			} else if pool != nil {
-				lease, err = pool.Acquire(dialCtx, h)
+				// 透传 batchCtx（不额外套短硬超时）：pool.Acquire 内部自带按阶段连接/握手超时，且在人工核验指纹或 2FA 弹窗时自动暂停计时
+				lease, err = pool.Acquire(ctx, h)
 			} else {
 				err = i18n.NewError("t_err_ssh_not_ready", "SSH connection is not ready", nil, nil)
 			}
@@ -754,7 +752,7 @@ func (a *Module) testSSHHostsBatchAsync(targets []sshcore.HostProfile) {
 			sem <- struct{}{}
 			go func() {
 				defer func() { <-sem }()
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				ctx, cancel := context.WithTimeout(sshcore.WithInteractiveAuth(context.Background(), false), 10*time.Second)
 				defer cancel()
 				eff, _ := sshcore.ResolveEffectiveHostWithMap(hc, folderByID)
 				res := pool.TestConnection(ctx, eff, false)
@@ -2994,6 +2992,16 @@ func (a *Module) buildSSHHostContextMenu(m *ui.Menu, h, eff sshcore.HostProfile)
 		m.Item(i18n.T("t_ssh_host_menu_test")).OnClick(uikit.Action(func() {
 			a.testSavedHostAsync(eff)
 		}))
+		m.Item(i18n.T("t_ssh_host_menu_reset_fp")).OnClick(uikit.Action(func() {
+			latest := a.latestSSHHostProfile(h)
+			a.confirm(host.ConfirmSpec{
+				Title:        i18n.T("t_ssh_confirm_reset_fp_title"),
+				Message:      i18n.Tf("t_ssh_confirm_reset_fp_msg", i18n.Args{"name": a.sshHostLabel(latest), "endpoint": a.maskSSHEndpoint(latest.EndpointLabel())}),
+				ConfirmLabel: i18n.T("t_ssh_action_confirm_reset_fp"),
+				Danger:       true,
+				OnConfirm:    func() { a.resetHostKnownKey(latest, nil) },
+			})
+		}))
 		m.Item(i18n.T("t_ssh_host_menu_browse_sftp")).OnClick(uikit.Action(func() {
 			ws.selectedHostID = h.ID
 			ws.leftPanelTab = 1
@@ -3090,7 +3098,8 @@ func (a *Module) renderSSHTreeFlatRow(p uikit.Palette, r sshTreeFlatRow, latestV
 				return s.Transparent
 			}),
 		}
-		row := ui.ButtonBase().Key("ssh-fav-h-"+hostID).Style(rowAttrs...).Label(hc.Name)
+		label := a.sshHostName(hc)
+		row := ui.ButtonBase().Key("ssh-fav-h-"+hostID).Style(rowAttrs...).Label(label)
 		row.OnHover(func(in bool) { hoveredSig.Set(in) })
 		row.Children(func() {
 			dotCol := p.BorderStrong
@@ -3103,7 +3112,8 @@ func (a *Module) renderSSHTreeFlatRow(p uikit.Palette, r sshTreeFlatRow, latestV
 					ui.Text(protoBadge).Style(s.FontSize(p.FS(8)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Purple), s.SingleLine(true))
 				})
 			}
-			ui.Text(firstNonEmpty(hc.Name, hc.Host)).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
+			a.renderSSHHostNumber(p, hc)
+			ui.Text(label).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
 			if eff.EnvTier != "" {
 				a.renderSSHEnvTierBadge(p, eff.EnvTier)
 			}
@@ -3154,17 +3164,19 @@ func (a *Module) renderSSHTreeFlatRow(p uikit.Palette, r sshTreeFlatRow, latestV
 
 	case sshRowRecentHost:
 		hc := r.Host
+		label := a.sshHostName(hc)
 		row := ui.ButtonBase().Key("ssh-rec-h-"+hc.ID).Style(
 			s.Width(s.Fill), s.Height(24), s.Padding(0, 5), s.PaddingStart(18), s.Radius(5), s.Justify(s.Start), s.Align(s.Center), s.Gap(5), s.Cursor(s.CursorPointer),
 			s.Hover(s.Background(p.CardHover)),
-		).Label(hc.Name)
+		).Label(label)
 		row.Children(func() {
 			dotCol := p.BorderStrong
 			if ws.activeHostIDs[hc.ID] {
 				dotCol = p.Success
 			}
 			ui.Box().Style(uikit.SizeAttr(5.5, 5.5), s.Radius(99), s.Background(dotCol), s.NoShrink(true))
-			ui.Text(firstNonEmpty(hc.Name, hc.Host)).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(500))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
+			a.renderSSHHostNumber(p, hc)
+			ui.Text(label).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(500))), s.TextColor(p.Text), s.Grow(1), s.SingleLine(true))
 			ui.Text(a.formatShortTime(hc.LastUsedAt)).Style(s.FontSize(p.FS(9.5)), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.SingleLine(true)).Direction(ui.LeftToRight)
 		})
 		row.OnClick(uikit.Action(func() {
@@ -4009,6 +4021,12 @@ func compactHostTreeEndpoint(eff sshcore.HostProfile) string {
 	}
 }
 
+func (a *Module) renderSSHHostNumber(p uikit.Palette, h sshcore.HostProfile) {
+	if a.privacyMask() && h.EffectiveProtocol() == sshcore.ProtocolSSH {
+		ui.Text(strings.TrimSpace(a.sshHostPrefix(sshHostAddress(h)))).Style(s.FontSize(p.FS(10)), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.NoShrink(true))
+	}
+}
+
 func (a *Module) renderSSHHostTreeRowV2(p uikit.Palette, h, eff sshcore.HostProfile, inh sshcore.HostInheritanceInfo, indent float32, visibleHostIDs *[]string, _ *bool) {
 	a.renderSSHHostTreeRowV2WithMenu(p, h, eff, inh, indent, nil, visibleHostIDs, true)
 }
@@ -4039,9 +4057,10 @@ func (a *Module) renderSSHHostTreeRowV2WithMenu(p uikit.Palette, h, eff sshcore.
 
 	draggingSig := ui.NewSignal(false)
 	hoveredSig := ui.NewSignal(false)
-	displayName := firstNonEmpty(h.Name, a.maskHostOrDomain(h.Host))
+	rawDisplayName := firstNonEmpty(h.Name, eff.Host)
+	displayName := a.sshHostName(eff)
 	subEndpoint := ""
-	if eff.Host != "" && !strings.Contains(strings.ToLower(displayName), strings.ToLower(eff.Host)) {
+	if eff.Host != "" && !strings.Contains(strings.ToLower(rawDisplayName), strings.ToLower(eff.Host)) {
 		subEndpoint = a.maskSSHEndpoint(compactHostTreeEndpoint(eff))
 	}
 
@@ -4137,6 +4156,7 @@ func (a *Module) renderSSHHostTreeRowV2WithMenu(p uikit.Palette, h, eff sshcore.
 			if subEndpoint == "" {
 				nameAttrs = append(nameAttrs, s.Grow(1))
 			}
+			a.renderSSHHostNumber(p, eff)
 			ui.Text(displayName).Style(nameAttrs...)
 			if subEndpoint != "" {
 				ui.Show(func() bool { return !hoveredSig.Get() }, func() {

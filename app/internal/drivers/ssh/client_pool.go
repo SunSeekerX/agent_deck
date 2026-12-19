@@ -216,7 +216,8 @@ type Pool struct {
 	mu                 sync.Mutex
 	leases             map[string]*Lease
 	refs               map[string]int
-	onState            func(hostID string, connected bool, errMsg string)
+	onState            func(hostID string, connected bool, err error)
+	onKnownHostChanged func(hostAddr string)
 	challengeFn        func(ctx context.Context, req AuthChallengeRequest) ([]string, error)
 	hostKeyConfirmFn   func(ctx context.Context, req HostKeyConfirmRequest) (bool, error)
 	credPromptFn       func(ctx context.Context, req CredentialPromptRequest) (CredentialPromptResponse, error)
@@ -234,10 +235,29 @@ func NewPool(store *Store) *Pool {
 }
 
 // SetStateHook 注册连接上下线状态回调
-func (p *Pool) SetStateHook(fn func(hostID string, connected bool, errMsg string)) {
+func (p *Pool) SetStateHook(fn func(hostID string, connected bool, err error)) {
 	p.mu.Lock()
 	p.onState = fn
 	p.mu.Unlock()
+}
+
+// SetKnownHostChangedHook 注册应用内 ssh_known_hosts 新增/覆盖/重置变更回调，供上层同步清理关联终端与测试失配态
+func (p *Pool) SetKnownHostChangedHook(fn func(hostAddr string)) {
+	p.mu.Lock()
+	p.onKnownHostChanged = fn
+	p.mu.Unlock()
+}
+
+func (p *Pool) notifyKnownHostChanged(hostAddr string) {
+	if p == nil || strings.TrimSpace(hostAddr) == "" {
+		return
+	}
+	p.mu.Lock()
+	cb := p.onKnownHostChanged
+	p.mu.Unlock()
+	if cb != nil {
+		cb(hostAddr)
+	}
 }
 
 // SetChallengeHandler 注册交互式 2FA/OTP 动态认证回调
@@ -337,9 +357,9 @@ func (p *Pool) Acquire(ctx context.Context, profile HostProfile) (*Lease, error)
 	client, jumps, closers, effProfile, err := p.dialChain(ctx, profile, visited, folders)
 	if err != nil {
 		if IsAuthCanceledError(err) {
-			p.notifyState(key, false, "")
+			p.notifyState(key, false, nil)
 		} else {
-			p.notifyState(key, false, err.Error())
+			p.notifyState(key, false, err)
 		}
 		return nil, err
 	}
@@ -375,7 +395,7 @@ func (p *Pool) Acquire(ctx context.Context, profile HostProfile) (*Lease, error)
 	p.mu.Unlock()
 
 	go p.watchLease(lease)
-	p.notifyState(key, true, "")
+	p.notifyState(key, true, nil)
 	return lease, nil
 }
 
@@ -394,7 +414,7 @@ func (p *Pool) Release(hostID string, disconnectIfIdle bool) {
 	p.mu.Unlock()
 	if toClose != nil {
 		toClose.closeAll()
-		p.notifyState(hostID, false, "")
+		p.notifyState(hostID, false, nil)
 	}
 }
 
@@ -407,7 +427,7 @@ func (p *Pool) Disconnect(hostID string) {
 	p.mu.Unlock()
 	if toClose != nil {
 		toClose.closeAll()
-		p.notifyState(hostID, false, "")
+		p.notifyState(hostID, false, nil)
 	}
 }
 
@@ -426,12 +446,12 @@ func (p *Pool) CloseAll() {
 	}
 }
 
-func (p *Pool) notifyState(hostID string, connected bool, errMsg string) {
+func (p *Pool) notifyState(hostID string, connected bool, err error) {
 	p.mu.Lock()
 	cb := p.onState
 	p.mu.Unlock()
 	if cb != nil {
-		cb(hostID, connected, errMsg)
+		cb(hostID, connected, err)
 	}
 }
 
@@ -516,11 +536,10 @@ func (p *Pool) evictLease(l *Lease, err error) {
 		delete(p.refs, l.HostID)
 	}
 	p.mu.Unlock()
-	msg := ""
-	if err != nil && !errors.Is(err, io.EOF) {
-		msg = err.Error()
+	if errors.Is(err, io.EOF) {
+		err = nil
 	}
-	p.notifyState(l.HostID, false, msg)
+	p.notifyState(l.HostID, false, err)
 }
 
 func (p *Pool) loadFolders() []Folder {
@@ -802,9 +821,10 @@ func (p *Pool) dialChain(ctx context.Context, profile HostProfile, visited map[s
 
 	for {
 		var tracker authAttemptTracker
+		var hostKeyErr error
 		hsDeadline := newHandshakeDeadline(profile.EffectiveConnectTimeout())
 		hsDeadline.Pause() // 拨号与解析私钥前暂不开始握手计时
-		cfg, authClosers, err := p.buildClientConfig(ctx, profile, addr, canPrompt, forcePasswordAuth, overridePassphrase, &tracker, hsDeadline)
+		cfg, authClosers, err := p.buildClientConfig(ctx, profile, addr, isJump, canPrompt, forcePasswordAuth, overridePassphrase, &tracker, hsDeadline, &hostKeyErr)
 		if err != nil {
 			hsDeadline.Stop()
 			if canPrompt && isSSHPassphraseError(err) && ppAttempts < maxInteractiveAttempts {
@@ -931,6 +951,13 @@ func (p *Pool) dialChain(ctx context.Context, profile HostProfile, visited map[s
 		_ = rawConn.Close()
 		closeAllClosers(authClosers)
 
+		// 主机指纹拒绝或指纹变更拦截必须保留精确结构化错误与本地化提示，避免被外层握手文案吞掉原因
+		if hostKeyErr != nil {
+			closeAllSSHClients(jumps)
+			closeAllClosers(jumpClosers)
+			return nil, nil, nil, profile, hostKeyErr
+		}
+
 		triedPassword := strings.TrimSpace(profile.Password) != ""
 		if canPrompt && (tracker.kbdWantedPassword.Load() || isSSHAuthFailure(hs.err)) && pwAttempts < maxInteractiveAttempts {
 			if pwAttempts > 0 && !tracker.kbdWantedPassword.Load() && serverRejectedAllPasswordMethods(hs.err, triedPassword) {
@@ -979,7 +1006,7 @@ func (p *Pool) dialChain(ctx context.Context, profile HostProfile, visited map[s
 	}
 }
 
-func (p *Pool) buildClientConfig(ctx context.Context, profile HostProfile, hostAddr string, canPrompt, forcePasswordAuth bool, overridePassphrase string, tracker *authAttemptTracker, hsDeadline *handshakeDeadline) (*ssh.ClientConfig, []io.Closer, error) {
+func (p *Pool) buildClientConfig(ctx context.Context, profile HostProfile, hostAddr string, isJump, canPrompt, forcePasswordAuth bool, overridePassphrase string, tracker *authAttemptTracker, hsDeadline *handshakeDeadline, hostKeyErrOut *error) (*ssh.ClientConfig, []io.Closer, error) {
 	var (
 		auths   []ssh.AuthMethod
 		closers []io.Closer
@@ -1217,7 +1244,7 @@ func (p *Pool) buildClientConfig(ctx context.Context, profile HostProfile, hostA
 		},
 		User:            user,
 		Auth:            auths,
-		HostKeyCallback: p.tofuHostKeyCallback(ctx, profile, hostAddr, hsDeadline),
+		HostKeyCallback: p.tofuHostKeyCallback(ctx, profile, hostAddr, isJump, hsDeadline, hostKeyErrOut),
 		Timeout:         profile.EffectiveConnectTimeout(),
 	}
 	if tracker != nil {
@@ -1253,8 +1280,15 @@ func PreferredSSHKeyExchanges() []string {
 	}
 }
 
-// tofuHostKeyCallback 实现 TOFU（默认首次静默信任，开启 ConfirmUnknownHostKey 时弹窗核验 SHA256 指纹，指纹突变或存储异常一律拒连防 MITM）
-func (p *Pool) tofuHostKeyCallback(ctx context.Context, profile HostProfile, hostAddr string, hsDeadline *handshakeDeadline) ssh.HostKeyCallback {
+// tofuHostKeyCallback 实现 TOFU（默认首次静默信任，开启 ConfirmUnknownHostKey 时弹窗核验首次指纹；
+// 已记录主机指纹变更时，在交互式连接中暂停握手计时并弹出对比确认，用户同意后原子覆盖更新，拒绝或非交互场景一律 fail-closed 拦截）
+func (p *Pool) tofuHostKeyCallback(ctx context.Context, profile HostProfile, hostAddr string, isJump bool, hsDeadline *handshakeDeadline, hostKeyErrOut *error) ssh.HostKeyCallback {
+	recordErr := func(err error) error {
+		if hostKeyErrOut != nil && err != nil {
+			*hostKeyErrOut = err
+		}
+		return err
+	}
 	return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
 		fp := ssh.FingerprintSHA256(key)
 		pubStr := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key)))
@@ -1268,7 +1302,7 @@ func (p *Pool) tofuHostKeyCallback(ctx context.Context, profile HostProfile, hos
 				return nil
 			}
 			if confirmFn == nil || !InteractiveAuthEnabled(ctx) {
-				return i18n.NewError("t_err_ssh_hostkey_rejected", "Connection rejected: untrusted host fingerprint for {host}", i18n.Args{"host": hostAddr}, nil)
+				return recordErr(i18n.NewError("t_err_ssh_hostkey_rejected", "Connection rejected: untrusted host fingerprint for {host}", i18n.Args{"host": hostAddr}, ErrHostKeyRejected))
 			}
 			hsDeadline.Pause()
 			defer hsDeadline.Resume()
@@ -1279,44 +1313,111 @@ func (p *Pool) tofuHostKeyCallback(ctx context.Context, profile HostProfile, hos
 				KeyType:     key.Type(),
 				Fingerprint: fp,
 				PublicKey:   pubStr,
+				IsJumpHost:  isJump,
 			})
 			if cerr != nil {
-				return cerr
+				return recordErr(cerr)
 			}
 			if !approved {
-				return i18n.NewError("t_err_ssh_hostkey_rejected", "Connection rejected: untrusted host fingerprint for {host}", i18n.Args{"host": hostAddr}, nil)
+				return recordErr(i18n.NewError("t_err_ssh_hostkey_rejected", "Connection rejected: untrusted host fingerprint for {host}", i18n.Args{"host": hostAddr}, ErrHostKeyRejected))
 			}
 			return nil
 		}
 
+		readOnly := isReadOnlyHostKey(ctx)
 		if p.store == nil {
 			return confirmUnknown()
 		}
 		existing, found, err := p.store.GetKnownHost(hostAddr)
 		if err != nil {
 			// 数据库读取失败必须 fail-closed，绝不静默跳过指纹保护
-			return fmt.Errorf("read known_hosts for %s: %w", hostAddr, err)
+			return recordErr(fmt.Errorf("read known_hosts for %s: %w", hostAddr, err))
 		}
 		if !found {
 			if err := confirmUnknown(); err != nil {
 				return err
 			}
-			if serr := p.store.SaveKnownHost(KnownHostEntry{
+			if readOnly {
+				return nil
+			}
+			inserted, serr := p.store.InsertKnownHostIfAbsent(KnownHostEntry{
 				HostAddr:    hostAddr,
 				KeyType:     key.Type(),
 				Fingerprint: fp,
 				PublicKey:   pubStr,
-			}); serr != nil {
-				return fmt.Errorf("save known_hosts for %s: %w", hostAddr, serr)
+			})
+			if serr != nil {
+				return recordErr(fmt.Errorf("save known_hosts for %s: %w", hostAddr, serr))
 			}
+			if !inserted {
+				return recordErr(i18n.NewError("t_err_ssh_hostkey_concurrent_changed", "Host key fingerprint for {host} was updated concurrently; reconnect and verify again", i18n.Args{"host": hostAddr}, &HostKeyChangedError{
+					HostID:         profile.ID,
+					HostName:       profile.Name,
+					HostAddr:       hostAddr,
+					NewKeyType:     key.Type(),
+					NewFingerprint: fp,
+					IsJumpHost:     isJump,
+				}))
+			}
+			p.notifyKnownHostChanged(hostAddr)
 			return nil
 		}
 		if existing.Fingerprint != fp {
-			return i18n.NewError("t_err_ssh_hostkey_changed", "Host key fingerprint for {host} changed (old: {old}, new: {new}), possible MITM risk; reset the fingerprint in Host Manager if the server was reinstalled", i18n.Args{
+			hkErr := &HostKeyChangedError{
+				HostID:         profile.ID,
+				HostName:       profile.Name,
+				HostAddr:       hostAddr,
+				OldKeyType:     existing.KeyType,
+				OldFingerprint: existing.Fingerprint,
+				NewKeyType:     key.Type(),
+				NewFingerprint: fp,
+				IsJumpHost:     isJump,
+			}
+			if !readOnly {
+				p.mu.Lock()
+				confirmFn := p.hostKeyConfirmFn
+				p.mu.Unlock()
+				if confirmFn != nil && InteractiveAuthEnabled(ctx) {
+					hsDeadline.Pause()
+					approved, cerr := confirmFn(ctx, HostKeyConfirmRequest{
+						HostID:         profile.ID,
+						HostName:       profile.Name,
+						HostAddr:       hostAddr,
+						KeyType:        key.Type(),
+						Fingerprint:    fp,
+						PublicKey:      pubStr,
+						Changed:        true,
+						OldKeyType:     existing.KeyType,
+						OldFingerprint: existing.Fingerprint,
+						IsJumpHost:     isJump,
+					})
+					hsDeadline.Resume()
+					if cerr != nil {
+						return recordErr(cerr)
+					}
+					if approved {
+						updated, serr := p.store.UpdateKnownHostIfFingerprintMatches(KnownHostEntry{
+							HostAddr:    hostAddr,
+							KeyType:     key.Type(),
+							Fingerprint: fp,
+							PublicKey:   pubStr,
+						}, existing.Fingerprint)
+						if serr != nil {
+							return recordErr(fmt.Errorf("save known_hosts for %s: %w", hostAddr, serr))
+						}
+						if !updated {
+							return recordErr(i18n.NewError("t_err_ssh_hostkey_concurrent_changed", "Host key fingerprint for {host} was updated concurrently; reconnect and verify again", i18n.Args{"host": hostAddr}, hkErr))
+						}
+						p.notifyKnownHostChanged(hostAddr)
+						return nil
+					}
+				}
+			}
+			return recordErr(i18n.NewError("t_err_ssh_hostkey_changed", "Host key fingerprint for {host} changed (old: {old}, new: {new}), possible MITM risk; verify and update the fingerprint if the server was reinstalled", i18n.Args{
 				"host": hostAddr,
 				"old":  existing.Fingerprint,
 				"new":  fp,
-			}, nil)
+			}, hkErr))
 		}
 		return nil
 	}

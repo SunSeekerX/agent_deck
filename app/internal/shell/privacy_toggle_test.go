@@ -223,10 +223,30 @@ func TestShellStatusBarHostsAwakePrivacyAndLanguageIndicators(t *testing.T) {
 	uikit.BumpUI()
 	tt.Frame()
 
-	// TopBar right stays ultra-clean: only Appearance toggle (Y <= 60).
-	themeLbl := i18n.T("t_nav_topbar_appearance_system")
-	if r, ok := tt.Find(themeLbl); !ok || r.Y > 60 {
-		t.Fatalf("expected appearance toggle %q in top bar (Y <= 60), ok=%v rect=%+v", themeLbl, ok, r)
+	// Appearance toggle lives in the bottom-right status bar (Y >= 750 in 800px window) so window controls stay clean.
+	themeTip := i18n.T("t_nav_topbar_appearance_system")
+	if r, ok := tt.Find(themeTip); ok && r.Y <= 60 {
+		t.Fatalf("expected top bar right to stay clean without appearance toggle, got rect=%+v", r)
+	}
+	themeLbl := i18n.T("t_settings_appearance_system")
+	if r, ok := tt.Find(themeLbl); !ok || r.Y < 750 {
+		t.Fatalf("expected appearance toggle %q in bottom status bar (Y >= 750), ok=%v rect=%+v", themeLbl, ok, r)
+	}
+	if err := tt.Click(themeLbl); err != nil {
+		t.Fatalf("click bottom status bar appearance toggle failed: %v", err)
+	}
+	tt.Frame()
+	if a.effectiveAppearanceMode() == appcfg.AppearanceSystem {
+		t.Fatal("expected clicking bottom status bar appearance toggle to cycle appearance mode")
+	}
+
+	// In conversation mode (no bottom status bar), appearance toggle moves to top-left near brand controls, keeping top-right window controls clean.
+	a.Navigate(host.ModuleAssistant, "chat")
+	tt.Frame()
+	curMode := a.effectiveAppearanceMode()
+	convThemeTip := i18n.T(pick(curMode == appcfg.AppearanceLight, "t_nav_topbar_appearance_light", pick(curMode == appcfg.AppearanceDark, "t_nav_topbar_appearance_dark", "t_nav_topbar_appearance_system")))
+	if r, ok := tt.Find(convThemeTip); !ok || r.Y > 60 || r.X > 500 {
+		t.Fatalf("expected conversation-mode appearance toggle %q in top-left (Y <= 60, X <= 500), ok=%v rect=%+v", convThemeTip, ok, r)
 	}
 
 	if got := tt.Untracked(); len(got) != 0 {

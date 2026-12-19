@@ -23,6 +23,7 @@ import (
 	mcpsyncui "agent_deck/internal/modules/mcp_sync/ui"
 	networkui "agent_deck/internal/modules/network/ui"
 	quickstartui "agent_deck/internal/modules/quickstart/ui"
+	reviewloopui "agent_deck/internal/modules/review_loop/ui"
 	sessionsui "agent_deck/internal/modules/sessions/ui"
 	settingsui "agent_deck/internal/modules/settings/ui"
 	sftpui "agent_deck/internal/modules/sftp/ui"
@@ -71,6 +72,7 @@ func defaultFeatures() []host.Feature {
 		sshui.New(),
 		sftpui.New(),
 		compareui.New(),
+		reviewloopui.New(),
 		assistantui.New(),
 		chatui.New(),
 		codewsui.New(),

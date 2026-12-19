@@ -255,6 +255,13 @@ func (m *Module) Init(h host.HostContext) error {
 	if bus := h.Events(); bus != nil {
 		m.unsubs = []func(){
 			uistore.Subscribe(bus, func(host.RefreshRequestedEvent) { m.start() }),
+			uistore.Subscribe(bus, func(host.ReviewLoopChangedEvent) {
+				if m.h != nil {
+					m.h.UpdateUI(func() {
+						m.railRev.Bump()
+					})
+				}
+			}),
 			uistore.Subscribe(bus, func(host.AgentsRefreshedEvent) {
 				m.catalog()
 				m.refreshClients()
@@ -344,6 +351,15 @@ func (m *Module) Commands() []host.CommandAction {
 func (m *Module) OnNavigate(payload any) {
 	route, _ := payload.(string)
 	switch route {
+	case "orchestrate":
+		uikit.BatchUI(func() {
+			m.startChats()
+			m.hideHistory = false
+			if m.orchPane() != nil {
+				m.railTab = railTabOrchestrate
+			}
+			m.railRev.Bump()
+		})
 	case "schedules":
 		uikit.BatchUI(func() {
 			m.startChats()
@@ -416,7 +432,21 @@ func (m *Module) isAnyBusy() bool {
 	return m.sending || m.liveBusyCount.Load() > 0 || m.taskBusyCount.Load() > 0
 }
 
+func (m *Module) orchPane() host.OrchestrationPanePort {
+	if m.h == nil {
+		return nil
+	}
+	p, ok := host.LookupService[host.OrchestrationPanePort](m.h.Services())
+	if !ok {
+		return nil
+	}
+	return p
+}
+
 func (m *Module) hasPendingAttention() bool {
+	if orch := m.orchPane(); orch != nil && orch.AttentionBadgeCount() > 0 {
+		return true
+	}
 	return m.taskPendingAttn.Load() || m.chatPendingAttn.Load() || m.pendingAttn.Load()
 }
 

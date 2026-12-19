@@ -23,6 +23,20 @@ import (
 	"github.com/egoist/mygo/ui/markdown"
 )
 
+const sessionsConfigSection = "sessions"
+
+type sessionsReaderConfig struct {
+	ReaderViewMode string `json:"reader_view_mode"`
+}
+
+func init() {
+	appcfg.RegisterSection(sessionsConfigSection, func() any {
+		return sessionsReaderConfig{
+			ReaderViewMode: string(sessions.ReaderViewDialogue),
+		}
+	})
+}
+
 // RoutePayload describes structured navigation filters or selection targets for Sessions.
 type RoutePayload struct {
 	SessionKey  string
@@ -66,11 +80,14 @@ type Module struct {
 	exportDirOverride   string
 	scanning            bool
 	showInjectedMsgs    bool
+	readerViewMode      sessions.ReaderViewMode
 	readerFocusMode     bool
 	detailMetaExpanded  bool
 	detailSearchOpen    bool
 
-	expandedBlocks map[string]bool
+	expandedBlocks    map[string]bool
+	expandedGroups    map[string]bool
+	expandedGroupsRev uint64
 
 	// In-session detail search & local annotations (pin / note / tags / batch cleanup)
 	detailSearch    string
@@ -129,9 +146,9 @@ type Module struct {
 	sessionByID      map[string]model.SessionMeta
 	searchRunner     uistore.LatestRunner
 	searchDebounce   time.Duration
-	viewMemo         uistore.Memo[sessionViewMemoKey, sessionViewDerived]
-	detailMsgsMemo   uistore.Memo[detailMsgsMemoKey, detailMsgsDerived]
-	markdownOptsMemo uistore.Memo[markdownOptsMemoKey, *markdown.Options]
+	viewMemo           uistore.Memo[sessionViewMemoKey, sessionViewDerived]
+	detailTimelineMemo uistore.Memo[detailTimelineMemoKey, sessions.ReaderTimeline]
+	markdownOptsMemo   uistore.Memo[markdownOptsMemoKey, *markdown.Options]
 	activeTurnIdx    int
 	msgList          *ui.ListElement[sessionMsgRowItem, string]
 }
@@ -157,7 +174,9 @@ func New() *Module {
 		stopCh:              make(chan struct{}),
 		sessionEnvFilter:    "all",
 		sessionAgentFilter:  "all",
+		readerViewMode:      sessions.ReaderViewDialogue,
 		expandedBlocks:      make(map[string]bool),
+		expandedGroups:      make(map[string]bool),
 		demoDetails:         make(map[string]sessions.SessionDetail),
 		remoteSessionsByEnv: make(map[string][]sessions.SessionMeta),
 		remoteEnvs:          make(map[string]envscan.Environment),
@@ -204,6 +223,10 @@ func (m *Module) Init(h host.HostContext) error {
 	if m.expandedBlocks == nil {
 		m.expandedBlocks = make(map[string]bool)
 	}
+	if m.expandedGroups == nil {
+		m.expandedGroups = make(map[string]bool)
+	}
+	m.loadReaderPrefsFromConfig()
 	if m.demoDetails == nil {
 		m.demoDetails = make(map[string]sessions.SessionDetail)
 	}

@@ -36,6 +36,7 @@ credentials/
 # Local dev data, temp & verification artifacts
 dev_data/
 ref/
+ref_github/
 .agent_tmp/
 .tmp.*
 *.tmp

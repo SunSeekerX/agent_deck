@@ -358,6 +358,8 @@ func (m *Module) renderCodeWorkspaceSidebar(p uikit.Palette) {
 
 		m.renderVirtualizedWorkspaceTree(p, folders, folderTermsMap, folderRunMap, dirTermsMap, dirRunMap)
 	})
+
+	m.renderSidebarOrchestrationTasks(p)
 }
 
 func (m *Module) renderWorkspaceSwitcherBar(p uikit.Palette) {
@@ -1517,6 +1519,10 @@ func (m *Module) renderPrimaryCodeEditorBody(p uikit.Palette) {
 						saveBtn.OnClick(uikit.Action(func() {
 							m.saveCodeTab(tabCopy, false)
 						}))
+					}
+
+					if tk.hasState {
+						m.renderEditorSendToTaskButton(p, tab)
 					}
 
 					renderModePill := func(key, label string, active bool, onTap func()) {

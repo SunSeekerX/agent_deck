@@ -218,6 +218,7 @@ func (m *Module) subscribeHostEvents() {
 			if m.isStopped() {
 				return
 			}
+			m.loadReaderPrefsFromConfig()
 			m.setRelTimeNow(time.Now())
 			m.relTimeBucket++
 			m.filterRev.Bump()
@@ -1090,6 +1091,9 @@ func (m *Module) loadSessionDetailAsync(meta sessions.SessionMeta, preserveDetai
 	if m.selectedSessionKey != meta.Key {
 		m.activeTurnIdx = 0
 		preserveDetail = false
+		clear(m.expandedBlocks)
+		clear(m.expandedGroups)
+		m.expandedGroupsRev++
 	}
 	m.selectedSessionKey = meta.Key
 	if m.isDemo() {
@@ -2464,34 +2468,6 @@ func shortAgentName(id string) string {
 		}
 		return id
 	}
-}
-
-func matchesSessionMessageQuery(msg sessions.SessionMessage, lowerQuery string) bool {
-	if lowerQuery == "" {
-		return true
-	}
-	if strings.Contains(strings.ToLower(msg.PlainText), lowerQuery) {
-		return true
-	}
-	if msg.Meta != nil && strings.Contains(strings.ToLower(msg.Meta.Model), lowerQuery) {
-		return true
-	}
-	for _, blk := range msg.Blocks {
-		if strings.Contains(strings.ToLower(blk.Text), lowerQuery) ||
-			strings.Contains(strings.ToLower(blk.Title), lowerQuery) ||
-			strings.Contains(strings.ToLower(blk.ToolName), lowerQuery) ||
-			strings.Contains(strings.ToLower(blk.Detail), lowerQuery) ||
-			strings.Contains(strings.ToLower(blk.InputPreview), lowerQuery) ||
-			strings.Contains(strings.ToLower(blk.OutputPreview), lowerQuery) {
-			return true
-		}
-		if blk.Diff != nil &&
-			(strings.Contains(strings.ToLower(blk.Diff.FilePath), lowerQuery) ||
-				strings.Contains(strings.ToLower(blk.Diff.Preview), lowerQuery)) {
-			return true
-		}
-	}
-	return false
 }
 
 func effectiveResumeCommand(meta sessions.SessionMeta, env envscan.Environment) string {

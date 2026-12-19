@@ -1278,11 +1278,95 @@ func (s *Store) SaveKnownHost(e KnownHostEntry) error {
 	return err
 }
 
+// InsertKnownHostIfAbsent 仅在尚无记录时原子写入首次信任指纹；若并发已写入完全相同指纹则幂等返回 true，若已写入不同指纹则返回 false 不覆盖
+func (s *Store) InsertKnownHostIfAbsent(e KnownHostEntry) (bool, error) {
+	e.HostAddr = sanitizeDBText(e.HostAddr)
+	e.KeyType = sanitizeDBText(e.KeyType)
+	e.Fingerprint = sanitizeDBText(e.Fingerprint)
+	e.PublicKey = sanitizeDBText(e.PublicKey)
+	if e.AddedAt == 0 {
+		e.AddedAt = time.Now().UnixMilli()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res, err := s.db.Exec(`
+		INSERT OR IGNORE INTO ssh_known_hosts(host_addr, key_type, fingerprint, public_key, added_at)
+		VALUES(?, ?, ?, ?, ?)
+	`, e.HostAddr, e.KeyType, e.Fingerprint, e.PublicKey, e.AddedAt)
+	if err != nil {
+		return false, err
+	}
+	if n, rerr := res.RowsAffected(); rerr == nil && n > 0 {
+		return true, nil
+	}
+	var curFP string
+	if qerr := s.db.QueryRow(`SELECT fingerprint FROM ssh_known_hosts WHERE host_addr = ?`, e.HostAddr).Scan(&curFP); qerr != nil {
+		if qerr == sql.ErrNoRows {
+			return false, nil
+		}
+		return false, qerr
+	}
+	return curFP == e.Fingerprint, nil
+}
+
+// UpdateKnownHostIfFingerprintMatches 仅当库中当前指纹仍等于 expectedOldFP 时才原子更新为新指纹（CAS）；
+// 若另一并发确认已写入完全相同的新指纹则幂等返回 true，若期间已被改为其他指纹或重置则返回 false 拒绝过期覆盖。
+func (s *Store) UpdateKnownHostIfFingerprintMatches(e KnownHostEntry, expectedOldFP string) (bool, error) {
+	e.HostAddr = sanitizeDBText(e.HostAddr)
+	e.KeyType = sanitizeDBText(e.KeyType)
+	e.Fingerprint = sanitizeDBText(e.Fingerprint)
+	e.PublicKey = sanitizeDBText(e.PublicKey)
+	if e.AddedAt == 0 {
+		e.AddedAt = time.Now().UnixMilli()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res, err := s.db.Exec(`
+		UPDATE ssh_known_hosts
+		SET key_type = ?, fingerprint = ?, public_key = ?, added_at = ?
+		WHERE host_addr = ? AND fingerprint = ?
+	`, e.KeyType, e.Fingerprint, e.PublicKey, e.AddedAt, e.HostAddr, expectedOldFP)
+	if err != nil {
+		return false, err
+	}
+	if n, rerr := res.RowsAffected(); rerr == nil && n > 0 {
+		return true, nil
+	}
+	var curFP string
+	if qerr := s.db.QueryRow(`SELECT fingerprint FROM ssh_known_hosts WHERE host_addr = ?`, e.HostAddr).Scan(&curFP); qerr != nil {
+		if qerr == sql.ErrNoRows {
+			return false, nil
+		}
+		return false, qerr
+	}
+	return curFP == e.Fingerprint, nil
+}
+
 func (s *Store) DeleteKnownHost(hostAddr string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, err := s.db.Exec(`DELETE FROM ssh_known_hosts WHERE host_addr = ?`, hostAddr)
 	return err
+}
+
+// ListKnownHosts 返回应用内置 TOFU 数据库中全部已信任主机公钥指纹记录（按最近更新倒序）
+func (s *Store) ListKnownHosts() ([]KnownHostEntry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.Query(`SELECT host_addr, key_type, fingerprint, public_key, added_at FROM ssh_known_hosts ORDER BY added_at DESC, host_addr ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []KnownHostEntry
+	for rows.Next() {
+		var e KnownHostEntry
+		if err := rows.Scan(&e.HostAddr, &e.KeyType, &e.Fingerprint, &e.PublicKey, &e.AddedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
 }
 
 // --- 快捷命令片段 ---

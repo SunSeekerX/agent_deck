@@ -323,7 +323,7 @@ func (a *Module) renderSSHHostTreeRow(p uikit.Palette, h sshcore.HostProfile, in
 	} else {
 		cardAttrs = append(cardAttrs, s.Background(s.Transparent), s.BorderColor(s.Transparent), s.Hover(s.Background(p.CardHover), s.BorderColor(p.Border)))
 	}
-	card := ui.ButtonBase().Key("ssh-host-"+h.ID).Style(cardAttrs...).Label(h.Name)
+	card := ui.ButtonBase().Key("ssh-host-"+h.ID).Style(cardAttrs...).Label(a.sshHostLabel(h))
 	card.OnHover(func(in bool) { hoveredSig.Set(in) })
 	card.Children(func() {
 		// 在线状态圆点 + OS 品牌图标
@@ -344,7 +344,7 @@ func (a *Module) renderSSHHostTreeRow(p uikit.Palette, h sshcore.HostProfile, in
 					fg = p.Text
 				}
 
-				ui.Text(firstNonEmpty(h.Name, h.Host)).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(fw))), s.TextColor(fg), s.Grow(1), s.SingleLine(true))
+				ui.Text(a.sshHostLabel(h)).Style(s.FontSize(p.FS(12)), s.FontWeight(s.Weight(p.FW(fw))), s.TextColor(fg), s.Grow(1), s.SingleLine(true))
 				if h.EnvTier != "" {
 					a.renderSSHEnvTierBadge(p, h.EnvTier)
 				}
@@ -420,6 +420,17 @@ func (a *Module) renderSSHHostTreeRow(p uikit.Palette, h sshcore.HostProfile, in
 		m.Item(i18n.T("t_ssh_host_menu_test")).OnClick(uikit.Action(func() {
 			a.testSavedHostAsync(h)
 		}))
+		if h.EffectiveProtocol() == sshcore.ProtocolSSH {
+			m.Item(i18n.T("t_ssh_host_menu_reset_fp")).OnClick(uikit.Action(func() {
+				a.confirm(apphost.ConfirmSpec{
+					Title:        i18n.T("t_ssh_confirm_reset_fp_title"),
+					Message:      i18n.Tf("t_ssh_confirm_reset_fp_msg", i18n.Args{"name": a.sshHostLabel(h), "endpoint": a.maskSSHEndpoint(h.EndpointLabel())}),
+					ConfirmLabel: i18n.T("t_ssh_action_confirm_reset_fp"),
+					Danger:       true,
+					OnConfirm:    func() { a.resetHostKnownKey(h, nil) },
+				})
+			}))
+		}
 		m.Item(i18n.T("t_ssh_host_menu_browse_sftp")).OnClick(uikit.Action(func() {
 			ws.selectedHostID = h.ID
 			ws.leftPanelTab = 1
@@ -1400,6 +1411,7 @@ func (a *Module) renderSSHRightWorkspace(p uikit.Palette) {
 					if activeWS != nil {
 						h.writeString(activeWS.ID)
 					}
+					h.writeBool(a.privacyMask())
 					h.writeInt(len(ws.workspaces))
 					for _, w := range ws.workspaces {
 						h.writeString(w.ID)
@@ -1462,7 +1474,8 @@ func (a *Module) renderSSHRightWorkspace(p uikit.Palette) {
 								s.Hover(s.Background(p.SurfaceSub), s.BorderColor(p.Border)),
 							)
 						}
-						tabBtn := ui.ButtonBase().Key("ssh-wstab-"+wCopy.ID).Style(tabAttrs...).Label(wCopy.Title)
+						title := a.maskFreeText(wCopy.Title)
+						tabBtn := ui.ButtonBase().Key("ssh-wstab-"+wCopy.ID).Style(tabAttrs...).Label(title)
 						tabBtn.Drag(sshWorkspaceTabDrag{WorkspaceID: wCopy.ID})
 						tabBtn.OnDragOver(func(src sshWorkspaceTabDrag, over bool) {
 							dragOverSig.Set(over && src.WorkspaceID != "" && src.WorkspaceID != wCopy.ID)
@@ -1491,7 +1504,7 @@ func (a *Module) renderSSHRightWorkspace(p uikit.Palette) {
 								fg = p.Accent
 							}
 
-							ui.Text(uikit.TruncateText(wCopy.Title, 24)).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(fg), s.SingleLine(true))
+							ui.Text(uikit.TruncateText(title, 24)).Style(s.FontSize(p.FS(11.5)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(fg), s.SingleLine(true))
 							if wCopy.Locked {
 								ui.Icon(uikit.IconShield).Style(uikit.SizeAttr(10, 10), s.TextColor(p.Warning), s.NoShrink(true))
 							}
@@ -2111,7 +2124,7 @@ func (a *Module) renderSSHLeafPane(p uikit.Palette, tab *sshTerminalTab, multiPa
 
 			ui.Text(func() string {
 				a.termRev.Track()
-				return tab.Title
+				return a.maskFreeText(tab.Title)
 			}).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.SingleLine(true), s.NoShrink(true))
 
 			ui.Show(func() bool {
@@ -2120,7 +2133,10 @@ func (a *Module) renderSSHLeafPane(p uikit.Palette, tab *sshTerminalTab, multiPa
 			}, func() {
 				ui.Text(func() string {
 					a.termRev.Track()
-					return firstNonEmpty(tab.CWD, tab.StatusText)
+					if tab.CWD != "" {
+						return tab.CWD
+					}
+					return a.sshTabStatus(tab)
 				}).Style(s.FontSize(p.FS(10.5)), s.Font(p.Mono()), s.FontWeight(s.Weight(p.MonoWeight())), s.TextColor(p.TextMuted), s.Grow(1), s.SingleLine(true)).Direction(ui.LeftToRight)
 			}, func() {
 				ui.Spacer()
@@ -2299,6 +2315,41 @@ func (a *Module) renderSSHLeafPane(p uikit.Palette, tab *sshTerminalTab, multiPa
 			})
 		})
 
+		// 主机公钥指纹变更内联警示条（异常态左侧 3px 危险能量条 + 1 步直达核验弹窗并重连）
+		ui.Show(func() bool {
+			a.termRev.Track()
+			return !tab.Connected && !tab.Connecting && tab.HostKeyChanged != nil
+		}, func() {
+			ui.Row().Selectable().Key("phk-bar-"+tab.ID).Style(
+				s.MinHeight(32), s.NoShrink(true), s.Padding(4, 10), s.Gap(8),
+				s.Background(p.DangerSoft), s.Align(s.Center),
+				s.BorderColor(p.Danger), s.BorderWidth(0, 0, 0, 3),
+			).Children(func() {
+				ui.Icon(uikit.IconAlert).Style(uikit.SizeAttr(14, 14), s.TextColor(p.Danger), s.NoShrink(true))
+				ui.Text(func() string {
+					a.termRev.Track()
+					hk := tab.HostKeyChanged
+					if hk == nil {
+						return ""
+					}
+					hostDisp := a.formatHostKeyDisplay(hk.HostName, hk.HostAddr)
+					if hk.IsJumpHost {
+						return i18n.Tf("t_ssh_pane_hostkey_jump_banner", i18n.Args{"host": hostDisp})
+					}
+					return i18n.Tf("t_ssh_pane_hostkey_banner", i18n.Args{"host": hostDisp})
+				}).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(600))), s.TextColor(p.Danger), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
+				a.renderSSHTinyBtn(p, "phk-cp-"+tab.ID, uikit.IconCopy, i18n.T("t_ssh_hostkey_copy_new_btn"), false, func() {
+					if tab.HostKeyChanged != nil {
+						a.copyTextToClipboard(a.maskSSHEndpoint(tab.HostKeyChanged.HostAddr), tab.HostKeyChanged.NewFingerprint)
+					}
+				})
+				uikit.RenderDangerAction(p, "phk-ver-"+tab.ID, uikit.IconShield, i18n.T("t_ssh_pane_verify_fp_btn"), func() {
+					a.ReconnectTab(tab)
+					a.bumpTerm()
+				})
+			})
+		})
+
 		// 可选：Zmodem 传输实时状态条或宏运行进度条
 		ui.Show(func() bool {
 			a.termRev.Track()
@@ -2409,12 +2460,12 @@ func (a *Module) renderSSHBottomTelemetry(p uikit.Palette, tab *sshTerminalTab) 
 
 		ui.Box().Style(uikit.SizeAttr(6.5, 6.5), s.Radius(99), s.Background(dotCol), s.NoShrink(true))
 
-		ui.Text(uikit.TruncateText(tab.Title, 16)).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.SingleLine(true), s.NoShrink(true))
+		ui.Text(uikit.TruncateText(a.maskFreeText(tab.Title), 16)).Style(s.FontSize(p.FS(11)), s.FontWeight(s.Weight(p.FW(700))), s.TextColor(p.Text), s.SingleLine(true), s.NoShrink(true))
 
 		if !isSSHLive {
 			if tab.StatusText != "" {
 
-				ui.Text(tab.StatusText).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextSecondary), s.SingleLine(true))
+				ui.Text(a.sshTabStatus(tab)).Style(s.FontSize(p.FS(10.5)), s.TextColor(p.TextSecondary), s.SingleLine(true))
 			}
 			if tab.CWD != "" {
 

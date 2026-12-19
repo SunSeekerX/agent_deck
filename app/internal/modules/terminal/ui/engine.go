@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -154,6 +155,9 @@ type terminalSession struct {
 	EverWorked         bool
 	WorkCyclePending   bool
 	LastOutputAt       time.Time
+	HookState          string // "" | working | waiting | done | error | idle
+	HookAgentID        string
+	HookEventAt        time.Time
 	LastTextHash       uint64
 	LastTextLen        int
 	LastPreviewSeq     uint64
@@ -1073,6 +1077,87 @@ func (m *Module) createTerminalPaneWithOptsAndEnv(sessID string, prof termkit.Pr
 	return m.createTerminalPaneInternal(sessID, prof, workDir, command, env, initialTitle, launchOpts, extraEnv, reusePaneID, nil, nil)
 }
 
+func hasEnvKeyCI(envMap map[string]string, key string) bool {
+	for k, v := range envMap {
+		if strings.EqualFold(strings.TrimSpace(k), key) && strings.TrimSpace(v) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveHookTargetEnv(spec termkit.LaunchSpec, env envscan.Environment) envscan.Environment {
+	targetEnv := env
+	if spec.IsWSL {
+		targetEnv.Kind = envscan.KindWSL
+		if strings.TrimSpace(targetEnv.Distro) == "" {
+			targetEnv.Distro = strings.TrimSpace(spec.Distro)
+		}
+		return targetEnv
+	}
+	if targetEnv.Kind == "" && runtime.GOOS == "windows" {
+		targetEnv.Kind = envscan.KindWindows
+	}
+	return targetEnv
+}
+
+func (m *Module) resolveTranslatedHookCoordFile(spec termkit.LaunchSpec, env envscan.Environment) string {
+	if m == nil || m.host == nil {
+		return ""
+	}
+	hr, ok := host.LookupService[host.HookReceiverPort](m.host.Services())
+	if !ok || hr == nil {
+		return ""
+	}
+	coordPath := strings.TrimSpace(hr.HookCoordFilePath())
+	if coordPath == "" {
+		return ""
+	}
+	targetEnv := resolveHookTargetEnv(spec, env)
+	if translated, err := envscan.TranslatePathForEnv(coordPath, targetEnv); err == nil && strings.TrimSpace(translated) != "" {
+		return translated
+	}
+	if spec.IsWSL || targetEnv.Kind == envscan.KindWSL {
+		return ""
+	}
+	return coordPath
+}
+
+func (m *Module) buildTerminalHookEnv(sessID, workDir string, spec termkit.LaunchSpec, env envscan.Environment, existing map[string]string) map[string]string {
+	out := make(map[string]string, 3)
+	if !hasEnvKeyCI(existing, "AGENT_DECK_SESSION_ID") {
+		if sid := strings.TrimSpace(sessID); sid != "" {
+			out["AGENT_DECK_SESSION_ID"] = sid
+		}
+	}
+	if !hasEnvKeyCI(existing, "AGENT_DECK_WORK_DIR") {
+		targetEnv := resolveHookTargetEnv(spec, env)
+		effectiveWorkDir := strings.TrimSpace(spec.Dir)
+		if effectiveWorkDir == "" {
+			if d := strings.TrimSpace(spec.DisplayDir); d != "" && d != "~" {
+				effectiveWorkDir = d
+			}
+		}
+		if effectiveWorkDir == "" {
+			effectiveWorkDir = strings.TrimSpace(workDir)
+		}
+		if effectiveWorkDir != "" && (spec.IsWSL || targetEnv.Kind == envscan.KindWSL) {
+			if translated, err := envscan.TranslatePathForEnv(effectiveWorkDir, targetEnv); err == nil && strings.TrimSpace(translated) != "" {
+				effectiveWorkDir = translated
+			}
+		}
+		if effectiveWorkDir != "" {
+			out["AGENT_DECK_WORK_DIR"] = effectiveWorkDir
+		}
+	}
+	if !hasEnvKeyCI(existing, "AGENT_DECK_HOOK_COORD_FILE") {
+		if coordPath := m.resolveTranslatedHookCoordFile(spec, env); coordPath != "" {
+			out["AGENT_DECK_HOOK_COORD_FILE"] = coordPath
+		}
+	}
+	return out
+}
+
 func (m *Module) createTerminalPaneInternal(sessID string, prof termkit.Profile, workDir, command string, env envscan.Environment, initialTitle string, launchOpts termkit.LaunchOptions, extraEnv map[string]string, reusePaneID string, initialFeed []byte, seedCommands []string) (*terminalPane, error) {
 	spec := termkit.BuildLaunchSpecWithOptions(prof, workDir, command, env, launchOpts)
 	paneID := strings.TrimSpace(reusePaneID)
@@ -1091,11 +1176,15 @@ func (m *Module) createTerminalPaneInternal(sessID string, prof termkit.Profile,
 
 	// 零污染会话级 OSC 133 Shell Integration 自动注入（仅交互式 Shell 生效）
 	launchCmd := append([]string(nil), spec.Command...)
-	mergedExtra := make(map[string]string, len(extraEnv)+2)
+	mergedExtra := make(map[string]string, len(extraEnv)+5)
 	for k, v := range extraEnv {
 		if !strings.EqualFold(strings.TrimSpace(k), "AGENT_DECK_HIST_SEED") {
 			mergedExtra[k] = v
 		}
+	}
+	hookExtra := m.buildTerminalHookEnv(sessID, workDir, spec, env, mergedExtra)
+	for k, v := range hookExtra {
+		mergedExtra[k] = v
 	}
 	shellIntegrationPS := false
 	siInjected := false
@@ -1157,9 +1246,14 @@ func (m *Module) createTerminalPaneInternal(sessID string, prof termkit.Profile,
 		if len(base) == 0 {
 			base = os.Environ()
 		}
-		spawnExtra := make(map[string]string, len(mergedExtra)+2)
+		spawnExtra := make(map[string]string, len(mergedExtra)+3)
 		for k, v := range mergedExtra {
 			spawnExtra[k] = v
+		}
+		if !hasEnvKeyCI(spawnExtra, "AGENT_DECK_HOOK_COORD_FILE") {
+			if coordPath := m.resolveTranslatedHookCoordFile(spec, env); coordPath != "" {
+				spawnExtra["AGENT_DECK_HOOK_COORD_FILE"] = coordPath
+			}
 		}
 		// 仅在真正启动且启用了会话级 Shell Integration 的交互式终端时单次生成种子，
 		// 杜绝构造 Options 时重复生成或向非交互进程泄露种子文件路径。
@@ -1183,8 +1277,15 @@ func (m *Module) createTerminalPaneInternal(sessID string, prof termkit.Profile,
 	}
 	baseEnvBuilder := func() []string { return buildEnv(false) }
 	spawnEnvBuilder := func() []string { return buildEnv(true) }
-	if len(extraEnv) > 0 {
-		spec.Env = mergeTerminalExtraEnv(spec.Env, extraEnv, spec.IsWSL)
+	if len(extraEnv) > 0 || len(hookExtra) > 0 {
+		specExtra := make(map[string]string, len(extraEnv)+len(hookExtra))
+		for k, v := range extraEnv {
+			specExtra[k] = v
+		}
+		for k, v := range hookExtra {
+			specExtra[k] = v
+		}
+		spec.Env = mergeTerminalExtraEnv(spec.Env, specExtra, spec.IsWSL)
 		pane.Spec = spec
 	}
 
@@ -1987,6 +2088,7 @@ func (m *Module) CloseNativeTerminalPane(sessID, paneID string) {
 
 // CloseTerminalSession 关闭整条垂直终端会话并回收所有子窗格 ConPTY 进程
 func (m *Module) CloseTerminalSession(sessID string) {
+	m.cancelAgentTurnSettlement(sessID)
 	if entry := m.ws.TearOutWindows[sessID]; entry != nil {
 		delete(m.ws.TearOutWindows, sessID)
 		if entry.Window != nil && !entry.Window.IsDestroyed() {
@@ -2605,6 +2707,7 @@ func (m *Module) openLocalTerminalLink(pane *terminalPane, link string) bool {
 
 // closeAllTerminals 在应用退出时先自动归档所有尚未归档的次抛 Agent 对话，再优雅关闭全部内嵌 Agent、底部服务、Quake、撕离窗与预览终端 ConPTY
 func (m *Module) closeAllTerminals() {
+	m.cancelAllAgentTurnSettlements()
 	m.stopAllLocalTermRecordings()
 	m.closeAppearancePreviewTerminal()
 	m.closeQuakeWindow()

@@ -18,9 +18,69 @@ import (
 )
 
 type interactiveAuthCtxKey struct{}
+type readOnlyHostKeyCtxKey struct{}
+
+// withReadOnlyHostKey 标记当前拨号上下文为只读诊断（如 TestConnection 跳板机链路），禁止写入或覆盖 ssh_known_hosts
+func withReadOnlyHostKey(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, readOnlyHostKeyCtxKey{}, true)
+}
+
+func isReadOnlyHostKey(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(readOnlyHostKeyCtxKey{}).(bool)
+	return v
+}
 
 // ErrAuthCanceled 标识用户主动取消了交互式 SSH 密码或私钥口令认证弹窗
 var ErrAuthCanceled = errors.New("ssh interactive authentication canceled")
+
+// ErrHostKeyChanged 标识远端 SSH 主机公钥指纹相对已保存记录发生变化而被拦截
+var ErrHostKeyChanged = errors.New("ssh host key fingerprint changed")
+
+// ErrHostKeyRejected 标识未知主机指纹被用户或非交互策略拒绝
+var ErrHostKeyRejected = errors.New("ssh host key fingerprint rejected")
+
+// HostKeyChangedError 携带指纹变更时的主机与新旧 SHA-256 指纹元数据，供上层 UI 渲染内联核验入口
+type HostKeyChangedError struct {
+	HostID         string
+	HostName       string
+	HostAddr       string
+	OldKeyType     string
+	OldFingerprint string
+	NewKeyType     string
+	NewFingerprint string
+	IsJumpHost     bool
+}
+
+func (e *HostKeyChangedError) Error() string {
+	if e == nil {
+		return ErrHostKeyChanged.Error()
+	}
+	return fmt.Sprintf("host key fingerprint changed for %s (old: %s, new: %s)", e.HostAddr, e.OldFingerprint, e.NewFingerprint)
+}
+
+func (e *HostKeyChangedError) Unwrap() error {
+	return ErrHostKeyChanged
+}
+
+// IsHostKeyChangedError 判断错误是否由远端主机公钥指纹变更拦截产生
+func IsHostKeyChangedError(err error) bool {
+	return err != nil && errors.Is(err, ErrHostKeyChanged)
+}
+
+// AsHostKeyChangedError 提取错误链中的主机公钥指纹变更详情
+func AsHostKeyChangedError(err error) (*HostKeyChangedError, bool) {
+	var target *HostKeyChangedError
+	if err != nil && errors.As(err, &target) {
+		return target, true
+	}
+	return nil, false
+}
 
 var errNeedPasswordPrompt = errors.New("ssh interactive password prompt required")
 
@@ -74,7 +134,7 @@ func isSSHAuthFailure(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || IsAuthCanceledError(err) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || IsAuthCanceledError(err) || IsHostKeyChangedError(err) || errors.Is(err, ErrHostKeyRejected) {
 		return false
 	}
 	if errors.Is(err, errNeedPasswordPrompt) {

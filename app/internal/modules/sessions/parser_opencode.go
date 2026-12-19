@@ -1078,12 +1078,17 @@ func buildOpenCodeMessageForAgent(agentID, role, id string, ts int64, info map[s
 						names = append(names, s)
 					}
 				}
-				if len(names) > 0 {
+				if unique := dedupeDiffFileList(names); len(unique) > 0 {
+					filePath := unique[0]
+					if len(unique) > 1 {
+						filePath = fmt.Sprintf("%s (+%d files)", unique[0], len(unique)-1)
+					}
 					blocks = append(blocks, SessionBlock{
 						Type: BlockDiff,
 						Diff: &DiffSummary{
-							FilePath: names[0],
-							Preview:  strings.Join(names, "\n"),
+							FilePath: filePath,
+							Files:    unique,
+							Preview:  strings.Join(unique, "\n"),
 						},
 					})
 				}

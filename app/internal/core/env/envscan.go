@@ -1,6 +1,7 @@
 package envscan
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 )
@@ -136,6 +137,138 @@ func ToWSLUnixPath(p string) (distro, unixPath string, ok bool) {
 	}
 	unixPath = "/" + strings.ReplaceAll(parts[1], `\`, "/")
 	return distro, unixPath, true
+}
+
+// WindowsDriveToWSLPath converts a Windows drive path (e.g. D:\code\proj) to /mnt/d/code/proj.
+func WindowsDriveToWSLPath(p string) (string, bool) {
+	trimmed := strings.TrimSpace(p)
+	if len(trimmed) < 2 || trimmed[1] != ':' {
+		return "", false
+	}
+	drive := trimmed[0]
+	if !((drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z')) {
+		return "", false
+	}
+	rest := strings.ReplaceAll(trimmed[2:], `\`, "/")
+	rest = strings.TrimLeft(rest, "/")
+	letter := strings.ToLower(string(drive))
+	if rest == "" {
+		return "/mnt/" + letter, true
+	}
+	return "/mnt/" + letter + "/" + rest, true
+}
+
+// WSLMountToWindowsPath converts /mnt/<drive>/... to <DRIVE>:\...
+func WSLMountToWindowsPath(p string) (string, bool) {
+	norm := strings.ReplaceAll(strings.TrimSpace(p), `\`, "/")
+	if !strings.HasPrefix(strings.ToLower(norm), "/mnt/") || len(norm) < 6 {
+		return "", false
+	}
+	drive := norm[5]
+	if !((drive >= 'a' && drive <= 'z') || (drive >= 'A' && drive <= 'Z')) {
+		return "", false
+	}
+	if len(norm) > 6 && norm[6] != '/' {
+		return "", false
+	}
+	letter := strings.ToUpper(string(drive))
+	if len(norm) <= 7 {
+		return letter + `:\`, true
+	}
+	rest := strings.ReplaceAll(norm[7:], "/", `\`)
+	return letter + `:\` + rest, true
+}
+
+// WSLUnixToUNCPath converts a WSL distro + unix path to \\wsl.localhost\<distro>\...
+func WSLUnixToUNCPath(distro, unixPath string) string {
+	d := strings.TrimSpace(distro)
+	u := strings.TrimLeft(strings.ReplaceAll(strings.TrimSpace(unixPath), `\`, "/"), "/")
+	if d == "" {
+		return unixPath
+	}
+	if u == "" {
+		return `\\wsl.localhost\` + d
+	}
+	return `\\wsl.localhost\` + d + `\` + strings.ReplaceAll(u, "/", `\`)
+}
+
+// TranslatePathForEnv converts rawPath (Windows drive path, /mnt/<drive>/..., or \\wsl.localhost\<distro>\...)
+// into the path format consumable by processes executing inside target (Windows host, any WSL distro, or Linux/macOS).
+func TranslatePathForEnv(rawPath string, target Environment) (string, error) {
+	p := strings.TrimSpace(rawPath)
+	if p == "" {
+		return "", fmt.Errorf("empty path")
+	}
+	switch target.Kind {
+	case KindWSL:
+		if distro, unixPath, ok := ToWSLUnixPath(p); ok {
+			if target.Distro != "" && !strings.EqualFold(distro, target.Distro) {
+				return "", fmt.Errorf("path belongs to WSL distro %q, cannot directly execute inside %q", distro, target.Distro)
+			}
+			return unixPath, nil
+		}
+		if wslPath, ok := WindowsDriveToWSLPath(p); ok {
+			return wslPath, nil
+		}
+		if strings.HasPrefix(p, "/") {
+			return p, nil
+		}
+		return "", fmt.Errorf("unsupported path %q for WSL target %q", p, target.Distro)
+
+	case KindWindows:
+		if distro, unixPath, ok := ToWSLUnixPath(p); ok {
+			if winPath, okMount := WSLMountToWindowsPath(unixPath); okMount {
+				return winPath, nil
+			}
+			return WSLUnixToUNCPath(distro, unixPath), nil
+		}
+		if winPath, ok := WSLMountToWindowsPath(p); ok {
+			return winPath, nil
+		}
+		if len(p) >= 2 && p[1] == ':' {
+			return strings.ReplaceAll(p, "/", `\`), nil
+		}
+		if strings.HasPrefix(p, "/") {
+			return "", fmt.Errorf("unix-only path %q has no Windows drive mapping; use a /mnt/<drive> or \\\\wsl.localhost\\\\<distro> path", p)
+		}
+		return p, nil
+
+	default:
+		if _, unixPath, ok := ToWSLUnixPath(p); ok {
+			return unixPath, nil
+		}
+		if wslPath, ok := WindowsDriveToWSLPath(p); ok {
+			return wslPath, nil
+		}
+		return p, nil
+	}
+}
+
+// CanonicalizeProjectPath normalizes a bare WSL Linux path (e.g. /home/ssx/proj, excluding /mnt/<drive>)
+// into an unambiguous \\wsl.localhost\<distro>\... UNC path bound to sourceEnv so Git and cross-distro
+// validation never silently target a different WSL distro.
+func CanonicalizeProjectPath(rawPath string, sourceEnv Environment) string {
+	p := strings.TrimSpace(rawPath)
+	if p == "" {
+		return ""
+	}
+	if IsWSLPath(p) {
+		return p
+	}
+	if _, ok := WSLMountToWindowsPath(p); ok {
+		return p
+	}
+	if sourceEnv.Kind == KindWSL && sourceEnv.Distro != "" && strings.HasPrefix(p, "/") {
+		return WSLUnixToUNCPath(sourceEnv.Distro, p)
+	}
+	return p
+}
+
+// TranslatePathBetweenEnvs validates cross-environment path compatibility before translating rawPath
+// into target's format. A bare Linux path belonging to one WSL distro cannot be used inside another distro.
+func TranslatePathBetweenEnvs(rawPath string, sourceEnv, targetEnv Environment) (string, error) {
+	canon := CanonicalizeProjectPath(rawPath, sourceEnv)
+	return TranslatePathForEnv(canon, targetEnv)
 }
 
 // OSReleaseInfo 封装解析自 Linux /etc/os-release 的系统发行版与版本信息

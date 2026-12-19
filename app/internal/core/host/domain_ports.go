@@ -300,3 +300,53 @@ type AppUpdaterPort interface {
 	OpenUpdateModal()
 	CloseUpdateModal()
 }
+
+// ReviewLoopTaskSummary is a lightweight cross-module projection of an orchestration task
+// exposed to Code Workspace, Infinite Canvas, and MCP Server without horizontal module imports.
+type ReviewLoopTaskSummary struct {
+	ID             string `json:"id"`
+	Title          string `json:"title"`
+	ProjectRoot    string `json:"projectRoot"`
+	WorktreePath   string `json:"worktreePath,omitempty"`
+	Branch         string `json:"branch,omitempty"`
+	Status         string `json:"status"`
+	Round          int    `json:"round"`
+	MaxRounds      int    `json:"maxRounds"`
+	FindingP0      int    `json:"findingP0"`
+	FindingP1      int    `json:"findingP1"`
+	FindingP2      int    `json:"findingP2"`
+	DevEnvLabel    string `json:"devEnvLabel,omitempty"`
+	ReviewEnvLabel string `json:"reviewEnvLabel,omitempty"`
+	NeedsAttention bool   `json:"needsAttention"`
+	PausedBranch   string `json:"pausedBranch,omitempty"`
+}
+
+// OrchestrationPanePort exposes the AGY×Codex orchestration rail & main view under the
+// top-level Chat mode ("Chat | Orchestrate | Schedules") and lightweight workspace bridge
+// without horizontal coupling between modules/assistant, modules/code_workspace, and modules/review_loop.
+type OrchestrationPanePort interface {
+	RenderRail(p uikit.Palette)
+	RenderMain(p uikit.Palette)
+	AttentionBadgeCount() int
+	Revision() uint64
+	TaskSummaries() []ReviewLoopTaskSummary
+	OpenTask(taskID string)
+	SendSnippetToActiveTask(file string, lineStart, lineEnd int, snippet string) bool
+}
+
+// ReviewLoopMCPPort exposes structured orchestration operations to the built-in MCP Server
+// so AGY or Codex can inspect tasks, submit code for independent review, or read findings.
+type ReviewLoopMCPPort interface {
+	MCPListTasks(ctx context.Context) (any, error)
+	MCPGetTask(ctx context.Context, taskID string) (any, error)
+	MCPSubmitForReview(ctx context.Context, taskID string) (any, error)
+	MCPListFindings(ctx context.Context, taskID string, round int) (any, error)
+	MCPRecordDecision(ctx context.Context, taskID, decision string) (any, error)
+}
+
+// HookReceiverPort exposes loopback Hook receiver lifecycle and coordinate path lookup
+// so enabling terminal hooks ensures the receiver is running and terminals inject the exact coord file.
+type HookReceiverPort interface {
+	EnsureHookReceiver() (coordPath string, err error)
+	HookCoordFilePath() string
+}

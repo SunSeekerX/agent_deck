@@ -8,7 +8,7 @@ import (
 // 以下构建元数据由 build.ps1 / package.ps1 通过 -ldflags 注入（采用单整数递增版本号：1, 2, 3...），
 // 默认值与仓库根 package.json 保持同步（由 app/scripts/version.mjs 自动维护）。
 var (
-	BuildVersion         = "14"
+	BuildVersion         = "15"
 	BuildChannel         = "stable"
 	BuildCommit          = ""
 	BuildTime            = ""

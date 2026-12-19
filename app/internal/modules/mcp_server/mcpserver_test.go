@@ -272,14 +272,14 @@ func TestServeStdioRoundTripAllTools(t *testing.T) {
 	if pingResp := decodeLine(1); pingResp.Error != nil {
 		t.Fatalf("ping returned error: %+v", pingResp.Error)
 	}
-	// 3. tools/list -> 6 tools
+	// 3. tools/list -> 11 tools (6 core + 5 workflow orchestration tools)
 	listResp := decodeLine(2)
 	listRaw, _ := json.Marshal(listResp.Result)
 	var listParsed struct {
 		Tools []ToolSpec `json:"tools"`
 	}
-	if err := json.Unmarshal(listRaw, &listParsed); err != nil || len(listParsed.Tools) != 6 {
-		t.Fatalf("expected 6 tools in tools/list, got len=%d err=%v", len(listParsed.Tools), err)
+	if err := json.Unmarshal(listRaw, &listParsed); err != nil || len(listParsed.Tools) != len(cachedToolSpecs) {
+		t.Fatalf("expected %d tools in tools/list, got len=%d err=%v", len(cachedToolSpecs), len(listParsed.Tools), err)
 	}
 
 	extractToolText := func(lineIdx int) string {
@@ -728,4 +728,526 @@ func TestProbeHTTPHealthForDataDirIsolation(t *testing.T) {
 	if ProbeHTTPHealthForDataDir(probeCtx, srvFromHub.Addr(), dirB) {
 		t.Fatalf("expected ProbeHTTPHealthForDataDir to reject mismatched dir %q against Hub.Layout.Root %q", dirB, hubRoot)
 	}
+}
+
+type fakeReviewLoopBridge struct {
+	mu          sync.Mutex
+	listedCnt   int
+	gotTaskIDs  []string
+	submitted   []string
+	findingsReq []struct {
+		taskID string
+		round  int
+	}
+	decisions []struct {
+		taskID   string
+		decision string
+	}
+}
+
+func (f *fakeReviewLoopBridge) MCPListTasks(_ context.Context) (any, error) {
+	f.mu.Lock()
+	f.listedCnt++
+	f.mu.Unlock()
+	return map[string]any{
+		"tasks": []map[string]any{
+			{"id": "task-1", "title": "Wave 3 MCP Fusion", "status": "developing"},
+		},
+	}, nil
+}
+
+func (f *fakeReviewLoopBridge) MCPGetTask(_ context.Context, taskID string) (any, error) {
+	f.mu.Lock()
+	f.gotTaskIDs = append(f.gotTaskIDs, taskID)
+	f.mu.Unlock()
+	return map[string]any{"id": taskID, "status": "developing", "round": 1}, nil
+}
+
+func (f *fakeReviewLoopBridge) MCPSubmitForReview(_ context.Context, taskID string) (any, error) {
+	f.mu.Lock()
+	f.submitted = append(f.submitted, taskID)
+	f.mu.Unlock()
+	return map[string]any{"id": taskID, "status": "reviewing", "round": 2}, nil
+}
+
+func (f *fakeReviewLoopBridge) MCPListFindings(_ context.Context, taskID string, round int) (any, error) {
+	f.mu.Lock()
+	f.findingsReq = append(f.findingsReq, struct {
+		taskID string
+		round  int
+	}{taskID: taskID, round: round})
+	f.mu.Unlock()
+	return map[string]any{
+		"task_id": taskID,
+		"round":   round,
+		"findings": []map[string]any{
+			{"id": "f-1", "severity": "P1", "title": "Cancel timer on exit"},
+		},
+	}, nil
+}
+
+func (f *fakeReviewLoopBridge) MCPRecordDecision(_ context.Context, taskID, decision string) (any, error) {
+	f.mu.Lock()
+	f.decisions = append(f.decisions, struct {
+		taskID   string
+		decision string
+	}{taskID: taskID, decision: decision})
+	f.mu.Unlock()
+	return map[string]any{"ok": true, "task_id": taskID, "decision": decision}, nil
+}
+
+func TestWorkflowMCPToolsAndUnavailableBridge(t *testing.T) {
+	// 1. When ReviewLoop == nil, all 5 workflow tools return a clean isError result.
+	unwired := New(Dependencies{ServerVersion: "v1"})
+	for _, tc := range []struct {
+		name string
+		args string
+	}{
+		{"workflow_list_tasks", `{}`},
+		{"workflow_get_task", `{"task_id":"task-1"}`},
+		{"workflow_submit_for_review", `{"task_id":"task-1"}`},
+		{"workflow_list_findings", `{"task_id":"task-1","round":1}`},
+		{"workflow_record_decision", `{"task_id":"task-1","decision":"Keep strict layering"}`},
+	} {
+		res, rpcErr := unwired.callTool(context.Background(), tc.name, json.RawMessage(tc.args))
+		if rpcErr != nil {
+			t.Fatalf("%s returned unexpected rpcErr: %+v", tc.name, rpcErr)
+		}
+		if !res.IsError || len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, "unavailable") {
+			t.Fatalf("%s expected unavailable tool error, got %+v", tc.name, res)
+		}
+	}
+
+	// 2. When ReviewLoop is wired, verify all 5 tools round-trip cleanly via JSON-RPC.
+	bridge := &fakeReviewLoopBridge{}
+	srv := New(Dependencies{
+		ServerVersion: "v9",
+		ReviewLoop:    bridge,
+	})
+
+	callJSON := func(name string, args map[string]any) CallToolResult {
+		t.Helper()
+		reqRaw, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      name,
+				"arguments": args,
+			},
+		})
+		respBytes, ok := srv.HandleRPC(context.Background(), reqRaw)
+		if !ok {
+			t.Fatalf("%s produced no RPC response", name)
+		}
+		var rpcResp RPCResponse
+		if err := json.Unmarshal(respBytes, &rpcResp); err != nil {
+			t.Fatalf("%s invalid RPC JSON: %v", name, err)
+		}
+		if rpcResp.Error != nil {
+			t.Fatalf("%s returned RPC error: %+v", name, rpcResp.Error)
+		}
+		resRaw, _ := json.Marshal(rpcResp.Result)
+		var out CallToolResult
+		if err := json.Unmarshal(resRaw, &out); err != nil {
+			t.Fatalf("%s decode CallToolResult: %v", name, err)
+		}
+		return out
+	}
+
+	if res := callJSON("workflow_list_tasks", map[string]any{}); res.IsError || !strings.Contains(res.Content[0].Text, "Wave 3 MCP Fusion") {
+		t.Fatalf("workflow_list_tasks unexpected result: %+v", res)
+	}
+	if res := callJSON("workflow_get_task", map[string]any{"task_id": "task-1"}); res.IsError || !strings.Contains(res.Content[0].Text, `"id": "task-1"`) {
+		t.Fatalf("workflow_get_task unexpected result: %+v", res)
+	}
+	if res := callJSON("workflow_submit_for_review", map[string]any{"task_id": "task-1"}); res.IsError || !strings.Contains(res.Content[0].Text, `"status": "reviewing"`) {
+		t.Fatalf("workflow_submit_for_review unexpected result: %+v", res)
+	}
+	if res := callJSON("workflow_list_findings", map[string]any{"task_id": "task-1", "round": 2}); res.IsError || !strings.Contains(res.Content[0].Text, "Cancel timer on exit") {
+		t.Fatalf("workflow_list_findings unexpected result: %+v", res)
+	}
+	if res := callJSON("workflow_record_decision", map[string]any{"task_id": "task-1", "decision": "Use 3s settlement grace"}); res.IsError || !strings.Contains(res.Content[0].Text, "Use 3s settlement grace") {
+		t.Fatalf("workflow_record_decision unexpected result: %+v", res)
+	}
+
+	// Required argument checks.
+	if res := callJSON("workflow_get_task", map[string]any{}); !res.IsError {
+		t.Fatalf("expected error for missing task_id in workflow_get_task")
+	}
+	if res := callJSON("workflow_record_decision", map[string]any{"task_id": "task-1"}); !res.IsError {
+		t.Fatalf("expected error for missing decision in workflow_record_decision")
+	}
+	if res := callJSON("workflow_list_findings", map[string]any{"task_id": "task-1", "round": -1}); !res.IsError {
+		t.Fatalf("expected error for negative round in workflow_list_findings")
+	}
+
+	// Verify read-only metadata in ToolSpecs.
+	roByName := map[string]bool{}
+	for _, spec := range ToolSpecs() {
+		roByName[spec.Name] = spec.ReadOnly
+	}
+	if !roByName["workflow_list_tasks"] || !roByName["workflow_get_task"] || !roByName["workflow_list_findings"] {
+		t.Fatalf("expected list/get/findings workflow tools to be ReadOnly=true: %+v", roByName)
+	}
+	if roByName["workflow_submit_for_review"] || roByName["workflow_record_decision"] {
+		t.Fatalf("expected submit/record workflow tools to be ReadOnly=false: %+v", roByName)
+	}
+
+	bridge.mu.Lock()
+	defer bridge.mu.Unlock()
+	if bridge.listedCnt != 1 || len(bridge.gotTaskIDs) != 1 || len(bridge.submitted) != 1 ||
+		len(bridge.findingsReq) != 1 || bridge.findingsReq[0].round != 2 ||
+		len(bridge.decisions) != 1 || bridge.decisions[0].decision != "Use 3s settlement grace" {
+		t.Fatalf("unexpected bridge call log: list=%d get=%v submit=%v findings=%+v decisions=%+v",
+			bridge.listedCnt, bridge.gotTaskIDs, bridge.submitted, bridge.findingsReq, bridge.decisions)
+	}
+}
+
+func TestHTTPHookEndpointAuthNormalizationAndCoordLifecycle(t *testing.T) {
+	dataDir := t.TempDir()
+	coordFile := filepath.Join(dataDir, hookEndpointFileName)
+
+	var (
+		mu       sync.Mutex
+		received []AgentHookPayload
+	)
+	srv := New(Dependencies{
+		DataDir:       dataDir,
+		ServerVersion: "v9",
+		AuthToken:     "hook_tok_alpha",
+		OnAgentHook: func(hp AgentHookPayload) {
+			mu.Lock()
+			received = append(received, hp)
+			mu.Unlock()
+		},
+	})
+	if err := srv.StartHTTP("127.0.0.1:0"); err != nil {
+		t.Fatalf("StartHTTP failed: %v", err)
+	}
+	stopped := false
+	defer func() {
+		if !stopped {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = srv.Stop(ctx)
+		}
+	}()
+
+	// 1. Verify hook_endpoint.json is written atomically with endpoint + token.
+	coordRaw, err := os.ReadFile(coordFile)
+	if err != nil {
+		t.Fatalf("expected hook_endpoint.json to exist after StartHTTP: %v", err)
+	}
+	var coord hookEndpointFilePayload
+	if err := json.Unmarshal(coordRaw, &coord); err != nil {
+		t.Fatalf("invalid hook_endpoint.json: %v (%s)", err, string(coordRaw))
+	}
+	wantEndpoint := "http://" + srv.Addr()
+	if coord.Endpoint != wantEndpoint || coord.Token != "hook_tok_alpha" {
+		t.Fatalf("hook_endpoint.json mismatch: got %+v, want endpoint=%q token=%q", coord, wantEndpoint, "hook_tok_alpha")
+	}
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	postHook := func(path, authHeader, hookTokenHeader, body string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, wantEndpoint+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if authHeader != "" {
+			req.Header.Set("Authorization", authHeader)
+		}
+		if hookTokenHeader != "" {
+			req.Header.Set("X-AgentDeck-Hook-Token", hookTokenHeader)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s failed: %v", path, err)
+		}
+		return resp
+	}
+
+	// 2. Auth enforcement: missing or wrong token -> 401.
+	respUnauth := postHook("/hook/antigravity", "", "", `{"sessionId":"s1","eventName":"PreToolUse"}`)
+	_ = respUnauth.Body.Close()
+	if respUnauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without auth on /hook/antigravity, got %d", respUnauth.StatusCode)
+	}
+	respWrong := postHook("/hook/codex", "", "wrong_token", `{"sessionId":"s1","eventName":"PermissionRequest"}`)
+	_ = respWrong.Body.Close()
+	if respWrong.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 with wrong X-AgentDeck-Hook-Token, got %d", respWrong.StatusCode)
+	}
+
+	// 3. POST /hook/antigravity PreToolUse (Bearer) -> working.
+	respPre := postHook("/hook/antigravity", "Bearer hook_tok_alpha", "", `{
+		"sessionId": "sess-agy-1",
+		"eventName": "PreToolUse",
+		"workDir": "/mnt/d/code/repo",
+		"payload": {"tool_name": "read_file", "conversation_id": "conv-99"}
+	}`)
+	_ = respPre.Body.Close()
+	if respPre.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for AGY PreToolUse, got %d", respPre.StatusCode)
+	}
+
+	// 4. POST /hook/codex PermissionRequest (X-AgentDeck-Hook-Token) -> waiting.
+	respPerm := postHook("/hook/codex", "", "hook_tok_alpha", `{
+		"sessionId": "sess-codex-1",
+		"eventName": "PermissionRequest",
+		"workDir": "D:\\code\\repo",
+		"payload": {"tool_name": "shell", "message": "Approve git push"}
+	}`)
+	_ = respPerm.Body.Close()
+	if respPerm.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for Codex PermissionRequest, got %d", respPerm.StatusCode)
+	}
+
+	// 5. POST /hook/antigravity Stop with fullyIdle:false -> stays working.
+	respSubStop := postHook("/hook/antigravity", "", "hook_tok_alpha", `{
+		"sessionId": "sess-agy-1",
+		"eventName": "Stop",
+		"payload": {"fullyIdle": false, "message": "background task still running"}
+	}`)
+	_ = respSubStop.Body.Close()
+	if respSubStop.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for AGY Stop(fullyIdle:false), got %d", respSubStop.StatusCode)
+	}
+
+	// 6. POST /hook/antigravity Stop (default / fullyIdle omitted) -> done.
+	respFinalStop := postHook("/hook/antigravity", "Bearer hook_tok_alpha", "", `{
+		"sessionId": "sess-agy-1",
+		"eventName": "Stop"
+	}`)
+	_ = respFinalStop.Body.Close()
+	if respFinalStop.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for AGY Stop, got %d", respFinalStop.StatusCode)
+	}
+
+	// 7. Body > 256 KiB rejected with 413.
+	huge := `{"sessionId":"s1","eventName":"PreToolUse","message":"` + strings.Repeat("a", maxHookBodyBytes+1024) + `"}`
+	respHuge := postHook("/hook/codex", "", "hook_tok_alpha", huge)
+	_ = respHuge.Body.Close()
+	if respHuge.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized hook body, got %d", respHuge.StatusCode)
+	}
+
+	mu.Lock()
+	got := append([]AgentHookPayload(nil), received...)
+	mu.Unlock()
+	if len(got) != 4 {
+		t.Fatalf("expected 4 hook deliveries, got %d: %+v", len(got), got)
+	}
+	if got[0].AgentID != "antigravity" || got[0].SessionID != "sess-agy-1" || got[0].State != "working" || got[0].ToolName != "read_file" || got[0].NativeID != "conv-99" {
+		t.Fatalf("unexpected hook[0]: %+v", got[0])
+	}
+	if got[1].AgentID != "codex" || got[1].SessionID != "sess-codex-1" || got[1].State != "waiting" || got[1].ToolName != "shell" || got[1].Message != "Approve git push" {
+		t.Fatalf("unexpected hook[1]: %+v", got[1])
+	}
+	if got[2].AgentID != "antigravity" || got[2].EventName != "Stop" || got[2].State != "working" || got[2].FullyIdle {
+		t.Fatalf("expected Stop(fullyIdle:false) to stay working, got hook[2]: %+v", got[2])
+	}
+	if got[3].AgentID != "antigravity" || got[3].EventName != "Stop" || got[3].State != "done" || !got[3].FullyIdle {
+		t.Fatalf("expected Stop without fullyIdle to normalize to done, got hook[3]: %+v", got[3])
+	}
+
+	// 8. Updating auth token refreshes hook_endpoint.json atomically.
+	srv.SetAuthToken("hook_tok_beta")
+	coordRaw2, err := os.ReadFile(coordFile)
+	if err != nil {
+		t.Fatalf("read refreshed hook_endpoint.json: %v", err)
+	}
+	if !strings.Contains(string(coordRaw2), "hook_tok_beta") {
+		t.Fatalf("expected refreshed token in hook_endpoint.json, got %s", string(coordRaw2))
+	}
+
+	// 9. Stop removes hook_endpoint.json cleanly.
+	client.CloseIdleConnections()
+	stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := srv.Stop(stopCtx); err != nil {
+		t.Fatalf("Stop failed: %v", err)
+	}
+	stopped = true
+	if _, err := os.Stat(coordFile); !os.IsNotExist(err) {
+		t.Fatalf("expected hook_endpoint.json to be removed on Stop, stat err=%v", err)
+	}
+}
+
+func TestHTTPWorkflowToolsAndHookRequireAuthToken(t *testing.T) {
+	bridge := &fakeReviewLoopBridge{}
+	var (
+		hookMu   sync.Mutex
+		hookHits []AgentHookPayload
+	)
+	srv := New(Dependencies{
+		ServerVersion: "v9",
+		AuthToken:     "", // deliberately empty to verify fail-closed security boundary
+		ReviewLoop:    bridge,
+		OnAgentHook: func(hp AgentHookPayload) {
+			hookMu.Lock()
+			hookHits = append(hookHits, hp)
+			hookMu.Unlock()
+		},
+	})
+	if err := srv.StartHTTP("127.0.0.1:0"); err != nil {
+		t.Fatalf("StartHTTP failed: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Stop(ctx)
+	}()
+
+	baseURL := "http://" + srv.Addr()
+	client := &http.Client{Timeout: 3 * time.Second}
+	defer client.CloseIdleConnections()
+
+	postRPC := func(authHeader string, toolName string, args map[string]any) (int, CallToolResult) {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      toolName,
+				"arguments": args,
+			},
+		})
+		req, err := http.NewRequest(http.MethodPost, baseURL+"/mcp", bytes.NewReader(payload))
+		if err != nil {
+			t.Fatalf("new /mcp request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if authHeader != "" {
+			req.Header.Set("Authorization", authHeader)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("POST /mcp (%s) failed: %v", toolName, err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return resp.StatusCode, CallToolResult{}
+		}
+		var rpcResp RPCResponse
+		if err := json.NewDecoder(resp.Body).Decode(&rpcResp); err != nil {
+			t.Fatalf("decode RPCResponse: %v", err)
+		}
+		if rpcResp.Error != nil {
+			t.Fatalf("unexpected RPC error for %s: %+v", toolName, rpcResp.Error)
+		}
+		rawRes, _ := json.Marshal(rpcResp.Result)
+		var out CallToolResult
+		if err := json.Unmarshal(rawRes, &out); err != nil {
+			t.Fatalf("decode CallToolResult: %v", err)
+		}
+		return resp.StatusCode, out
+	}
+
+	postHook := func(path, authHeader, hookTokenHeader, body string) int {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, baseURL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("new hook request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if authHeader != "" {
+			req.Header.Set("Authorization", authHeader)
+		}
+		if hookTokenHeader != "" {
+			req.Header.Set("X-AgentDeck-Hook-Token", hookTokenHeader)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s failed: %v", path, err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	workflowCases := []struct {
+		name string
+		args map[string]any
+	}{
+		{"workflow_list_tasks", map[string]any{}},
+		{"workflow_get_task", map[string]any{"task_id": "task-1"}},
+		{"workflow_submit_for_review", map[string]any{"task_id": "task-1"}},
+		{"workflow_list_findings", map[string]any{"task_id": "task-1", "round": 1}},
+		{"workflow_record_decision", map[string]any{"task_id": "task-1", "decision": "Require auth"}},
+	}
+
+	// 1. With authToken == "", ALL 5 workflow_* tools over HTTP are refused without invoking ReviewLoop.
+	for _, tc := range workflowCases {
+		status, res := postRPC("", tc.name, tc.args)
+		if status != http.StatusOK {
+			t.Fatalf("%s over unauthenticated HTTP status=%d, want 200 JSON-RPC tool error", tc.name, status)
+		}
+		if !res.IsError || len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, "workflow MCP tools require an auth token over HTTP") {
+			t.Fatalf("%s over HTTP with empty authToken should fail closed, got %+v", tc.name, res)
+		}
+	}
+	bridge.mu.Lock()
+	if bridge.listedCnt != 0 || len(bridge.gotTaskIDs) != 0 || len(bridge.submitted) != 0 || len(bridge.findingsReq) != 0 || len(bridge.decisions) != 0 {
+		bridge.mu.Unlock()
+		t.Fatalf("unauthenticated HTTP workflow calls must never invoke ReviewLoop bridge")
+	}
+	bridge.mu.Unlock()
+
+	// 2. With authToken == "", /hook/* MUST fail closed with 401 Unauthorized.
+	hookBody := `{"sessionId":"sess-1","eventName":"PreToolUse"}`
+	if st := postHook("/hook/antigravity", "", "", hookBody); st != http.StatusUnauthorized {
+		t.Fatalf("POST /hook/antigravity without server token status=%d, want 401", st)
+	}
+	if st := postHook("/hook/codex", "Bearer anything", "anything", hookBody); st != http.StatusUnauthorized {
+		t.Fatalf("POST /hook/codex without server token (even with client headers) status=%d, want 401", st)
+	}
+	hookMu.Lock()
+	if len(hookHits) != 0 {
+		hookMu.Unlock()
+		t.Fatalf("expected 0 hook deliveries when server authToken is empty, got %d", len(hookHits))
+	}
+	hookMu.Unlock()
+
+	// 3. Stdio transport remains authorized by parent process even when HTTP authToken == "".
+	stdioReq := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"workflow_list_tasks","arguments":{}}}` + "\n"
+	var stdioOut bytes.Buffer
+	if err := srv.ServeStdio(context.Background(), strings.NewReader(stdioReq), &stdioOut); err != nil {
+		t.Fatalf("ServeStdio failed: %v", err)
+	}
+	if !strings.Contains(stdioOut.String(), "Wave 3 MCP Fusion") || strings.Contains(stdioOut.String(), `"isError":true`) {
+		t.Fatalf("expected workflow_list_tasks over Stdio to succeed when HTTP authToken is empty, got %s", stdioOut.String())
+	}
+
+	// 4. Configure Bearer token: missing/wrong token -> 401; valid token -> all 5 workflow_* tools and /hook/* succeed.
+	const tok = "wf_hook_secret_token_2026"
+	srv.SetAuthToken(tok)
+
+	if st, _ := postRPC("", "workflow_list_tasks", map[string]any{}); st != http.StatusUnauthorized {
+		t.Fatalf("POST /mcp without Bearer when token set status=%d, want 401", st)
+	}
+	if st := postHook("/hook/antigravity", "", "", hookBody); st != http.StatusUnauthorized {
+		t.Fatalf("POST /hook/antigravity without Bearer when token set status=%d, want 401", st)
+	}
+
+	for _, tc := range workflowCases {
+		status, res := postRPC("Bearer "+tok, tc.name, tc.args)
+		if status != http.StatusOK || res.IsError {
+			t.Fatalf("%s with valid Bearer token failed: status=%d res=%+v", tc.name, status, res)
+		}
+	}
+	if st := postHook("/hook/antigravity", "Bearer "+tok, "", hookBody); st != http.StatusOK {
+		t.Fatalf("POST /hook/antigravity with valid Bearer status=%d, want 200", st)
+	}
+	if st := postHook("/hook/codex", "", tok, `{"sessionId":"sess-2","eventName":"PermissionRequest"}`); st != http.StatusOK {
+		t.Fatalf("POST /hook/codex with valid X-AgentDeck-Hook-Token status=%d, want 200", st)
+	}
+	hookMu.Lock()
+	if len(hookHits) != 2 {
+		hookMu.Unlock()
+		t.Fatalf("expected 2 authenticated hook deliveries, got %d", len(hookHits))
+	}
+	hookMu.Unlock()
 }

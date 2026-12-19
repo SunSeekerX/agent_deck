@@ -49,6 +49,7 @@ const (
 	ModuleCompare       ModuleID = "compare"
 	ModuleCostLedger    ModuleID = "cost_ledger"
 	ModuleCodeWorkspace ModuleID = "code_workspace"
+	ModuleReviewLoop    ModuleID = "review_loop"
 )
 
 // ModuleMeta 描述垂直业务积木的导航轨展示、快捷键与动态状态指示器元数据

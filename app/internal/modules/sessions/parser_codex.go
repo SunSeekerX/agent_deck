@@ -2,11 +2,13 @@ package sessions
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 
@@ -632,8 +634,22 @@ func loadCodexReader(meta SessionMeta, source io.Reader) (SessionDetail, error) 
 					strings.HasPrefix(outText, "patch rejected") ||
 					strings.Contains(outText, "Process exited with code ") && !strings.Contains(outText, "Process exited with code 0") {
 					status = "error"
+				} else if calls[callID].name == "apply_patch" {
+					firstLine, _, _ := strings.Cut(outText, "\n")
+					switch {
+					case strings.HasPrefix(firstLine, "aborted by user"):
+						status = "interrupted"
+					case strings.HasPrefix(firstLine, "Exit code: ") && strings.TrimSpace(firstLine) != "Exit code: 0":
+						status = "error"
+					case strings.TrimSpace(firstLine) != "Exit code: 0" && !strings.HasPrefix(firstLine, "Success. Updated "):
+						status = "unknown"
+					}
 				}
-				pushMsg("tool", ts, itemID, false, []SessionBlock{buildToolResultBlock(callID, status, outText, 0)})
+				result := buildToolResultBlock(callID, status, outText, 0)
+				if status == "interrupted" {
+					result.Status = status
+				}
+				pushMsg("tool", ts, itemID, false, []SessionBlock{result})
 
 			case "local_shell_call":
 				callID := firstNonEmpty(asString(payload["call_id"]), itemID)
@@ -774,14 +790,15 @@ func handleCodexItemCompleted(item map[string]any, ts int64, messages *[]Session
 		if len(changes) == 0 {
 			return
 		}
-		var firstFile string
+		paths := make([]string, 0, len(changes))
+		for fp := range changes {
+			paths = append(paths, fp)
+		}
+		sort.Strings(paths)
 		totalAdd, totalDel := 0, 0
 		var previewParts []string
-		for fp, rawChange := range changes {
-			if firstFile == "" {
-				firstFile = fp
-			}
-			ch := asMap(rawChange)
+		for _, fp := range paths {
+			ch := asMap(changes[fp])
 			if ch == nil {
 				continue
 			}
@@ -792,14 +809,29 @@ func handleCodexItemCompleted(item map[string]any, ts int64, messages *[]Session
 				previewParts = append(previewParts, diffText)
 			}
 		}
+		uniqueFiles := dedupeDiffFileList(paths)
+		firstFile := ""
+		if len(uniqueFiles) == 1 {
+			firstFile = uniqueFiles[0]
+		} else if len(uniqueFiles) > 1 {
+			firstFile = fmt.Sprintf("%s (+%d files)", uniqueFiles[0], len(uniqueFiles)-1)
+		}
 		diff := &DiffSummary{
 			FilePath: firstFile,
+			Files:    uniqueFiles,
 			Added:    totalAdd,
 			Removed:  totalDel,
 			Preview:  truncateRunes(strings.Join(previewParts, "\n"), diffPreviewMaxRunes),
 		}
 		if slot, ok := calls[itemID]; ok && slot.msgIdx < len(*messages) && slot.blockIdx < len((*messages)[slot.msgIdx].Blocks) {
-			(*messages)[slot.msgIdx].Blocks[slot.blockIdx].Diff = diff
+			call := &(*messages)[slot.msgIdx].Blocks[slot.blockIdx]
+			call.Diff = diff
+			switch asString(item["status"]) {
+			case "completed":
+				call.Status = "ok"
+			case "failed", "declined":
+				call.Status = "error"
+			}
 		}
 	case "CommandExecution":
 		if slot, ok := calls[itemID]; ok && slot.msgIdx < len(*messages) && slot.blockIdx < len((*messages)[slot.msgIdx].Blocks) {

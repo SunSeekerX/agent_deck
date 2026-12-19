@@ -1200,18 +1200,47 @@ func parseApplyPatchDiff(patch string) *DiffSummary {
 	if len(files) == 0 && added == 0 && removed == 0 {
 		return nil
 	}
+	uniqueFiles := dedupeDiffFileList(files)
 	filePath := ""
-	if len(files) == 1 {
-		filePath = files[0]
-	} else if len(files) > 1 {
-		filePath = fmt.Sprintf("%s (+%d files)", files[0], len(files)-1)
+	if len(uniqueFiles) == 1 {
+		filePath = uniqueFiles[0]
+	} else if len(uniqueFiles) > 1 {
+		filePath = fmt.Sprintf("%s (+%d files)", uniqueFiles[0], len(uniqueFiles)-1)
 	}
 	return &DiffSummary{
 		FilePath: filePath,
+		Files:    uniqueFiles,
 		Added:    added,
 		Removed:  removed,
 		Preview:  truncateRunes(patch, diffPreviewMaxRunes),
 	}
+}
+
+func dedupeDiffFileList(files []string) []string {
+	if len(files) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(files))
+	out := make([]string, 0, len(files))
+	for _, f := range files {
+		trimmed := strings.TrimSpace(f)
+		if trimmed == "" {
+			continue
+		}
+		norm := normalizeDiffFileKey(trimmed)
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+func normalizeDiffFileKey(fp string) string {
+	s := strings.TrimSpace(strings.ReplaceAll(fp, `\`, "/"))
+	s = strings.TrimPrefix(s, "./")
+	return s
 }
 
 // projectPlainText 将结构化块投影为便于检索、复制和预览的纯文本

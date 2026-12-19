@@ -110,6 +110,24 @@ func TestRecheck29UpgradeCacheResumeCommand(t *testing.T) {
 	if piWSL != "pi --session '/home/ssx/.pi/sessions/my sess.jsonl'" {
 		t.Fatalf("expected WSL Linux quoted path for Pi, got %q", piWSL)
 	}
+
+	// Verify Antigravity CLI resume command is preserved and safely quoted.
+	agyCmd := BuildSafeResumeCommand(wslEnv, SessionMeta{
+		AgentID:   "antigravity",
+		EnvID:     "wsl:ubuntu:ssx",
+		SessionID: "conv-1234-abcd",
+	})
+	if agyCmd != "agy --conversation conv-1234-abcd" {
+		t.Fatalf("expected safe agy resume command, got %q", agyCmd)
+	}
+	agyCLICmd := BuildSafeResumeCommand(winEnv, SessionMeta{
+		AgentID:   "antigravity_cli",
+		EnvID:     "windows",
+		SessionID: "conv; echo pwn",
+	})
+	if agyCLICmd != "agy --conversation 'conv; echo pwn'" {
+		t.Fatalf("expected quoted antigravity_cli resume command, got %q", agyCLICmd)
+	}
 }
 
 // TestRecheck29LongConversationFullText 回归测试 #21：

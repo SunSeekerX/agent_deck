@@ -38,6 +38,29 @@ type sessionSnapshotReader interface {
 	ReadSessions(func(storage.SQLReader) error) error
 }
 
+// ReviewLoopBridge defines the pure-domain orchestration port consumed by local MCP workflow tools.
+type ReviewLoopBridge interface {
+	MCPListTasks(ctx context.Context) (any, error)
+	MCPGetTask(ctx context.Context, taskID string) (any, error)
+	MCPSubmitForReview(ctx context.Context, taskID string) (any, error)
+	MCPListFindings(ctx context.Context, taskID string, round int) (any, error)
+	MCPRecordDecision(ctx context.Context, taskID, decision string) (any, error)
+}
+
+// AgentHookPayload describes a normalized agent lifecycle hook event delivered to POST /hook/<agent>.
+type AgentHookPayload struct {
+	AgentID    string    `json:"agentId"`
+	SessionID  string    `json:"sessionId"`
+	EventName  string    `json:"eventName"`
+	State      string    `json:"state"`
+	ToolName   string    `json:"toolName,omitempty"`
+	NativeID   string    `json:"nativeId,omitempty"`
+	WorkDir    string    `json:"workDir,omitempty"`
+	Message    string    `json:"message,omitempty"`
+	FullyIdle  bool      `json:"fullyIdle,omitempty"`
+	ReceivedAt time.Time `json:"receivedAt"`
+}
+
 // Dependencies 注入内置本地 MCP Server 所需的存储中枢与受控本机交互回调
 type Dependencies struct {
 	Hub               *storage.Hub
@@ -50,6 +73,8 @@ type Dependencies struct {
 	NotifyDesktop     func(ctx context.Context, in NotifyInput) error
 	OpenWorkspaceFile func(ctx context.Context, in OpenFileInput) error
 	ScanPorts         func(ctx context.Context, includeWSL bool) ([]sysnet.ListeningPort, error)
+	ReviewLoop        ReviewLoopBridge
+	OnAgentHook       func(AgentHookPayload)
 }
 
 // ToolSpec 描述单个 MCP Tool 的元数据与 JSON Schema 定义（同时用于 tools/list 与设置页只读展示）
@@ -205,9 +230,87 @@ var cachedToolSpecs = []ToolSpec{
 			},
 		},
 	},
+	{
+		Name:        "workflow_list_tasks",
+		Description: "List active and recent AGY x Codex orchestration tasks and their status (read-only).",
+		ReadOnly:    true,
+		InputSchema: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{},
+		},
+	},
+	{
+		Name:        "workflow_get_task",
+		Description: "Inspect full metadata, turns, review rounds, and summary for an orchestration task by task_id (read-only).",
+		ReadOnly:    true,
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"task_id": map[string]any{
+					"type":        "string",
+					"description": "Orchestration task ID returned by workflow_list_tasks.",
+				},
+			},
+			"required": []string{"task_id"},
+		},
+	},
+	{
+		Name:        "workflow_submit_for_review",
+		Description: "Submit an orchestration task's current changes for an independent read-only Codex code review round.",
+		ReadOnly:    false,
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"task_id": map[string]any{
+					"type":        "string",
+					"description": "Orchestration task ID to submit for review.",
+				},
+			},
+			"required": []string{"task_id"},
+		},
+	},
+	{
+		Name:        "workflow_list_findings",
+		Description: "List structured code review findings for an orchestration task, optionally filtered by review round (read-only).",
+		ReadOnly:    true,
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"task_id": map[string]any{
+					"type":        "string",
+					"description": "Orchestration task ID.",
+				},
+				"round": map[string]any{
+					"type":        "integer",
+					"description": "Optional 1-based review round number (0 or omitted returns latest findings).",
+					"minimum":     0,
+				},
+			},
+			"required": []string{"task_id"},
+		},
+	},
+	{
+		Name:        "workflow_record_decision",
+		Description: "Record an architectural or review decision on an orchestration task so subsequent rounds preserve consensus.",
+		ReadOnly:    false,
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"task_id": map[string]any{
+					"type":        "string",
+					"description": "Orchestration task ID.",
+				},
+				"decision": map[string]any{
+					"type":        "string",
+					"description": "Concise architectural or review decision note to record.",
+				},
+			},
+			"required": []string{"task_id", "decision"},
+		},
+	},
 }
 
-// ToolSpecs 返回 AgentDeck 内置本地 MCP Server 严格限定的 6 个安全边界工具清单（复用静态预构建定义，避免高频重建 Schema 映射）
+// ToolSpecs 返回 AgentDeck 内置本地 MCP Server 严格限定的安全边界工具清单（复用静态预构建定义，避免高频重建 Schema 映射）
 func ToolSpecs() []ToolSpec {
 	out := make([]ToolSpec, len(cachedToolSpecs))
 	copy(out, cachedToolSpecs)
@@ -218,8 +321,25 @@ type sessionLookupReader interface {
 	FindSession(key string) (model.SessionMeta, bool)
 }
 
+func isWorkflowToolName(name string) bool {
+	switch name {
+	case "workflow_list_tasks",
+		"workflow_get_task",
+		"workflow_submit_for_review",
+		"workflow_list_findings",
+		"workflow_record_decision":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMessage) (CallToolResult, *RPCError) {
-	switch strings.TrimSpace(name) {
+	trimmed := strings.TrimSpace(name)
+	if isWorkflowToolName(trimmed) && isUnauthenticatedHTTPTransport(ctx) {
+		return toolErrorResult("workflow MCP tools require an auth token over HTTP"), nil
+	}
+	switch trimmed {
 	case "search_agent_memory":
 		return s.toolSearchAgentMemory(ctx, rawArgs), nil
 	case "list_recent_sessions":
@@ -232,6 +352,16 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		return s.toolOpenWorkspaceFile(ctx, rawArgs), nil
 	case "list_listening_ports":
 		return s.toolListListeningPorts(ctx, rawArgs), nil
+	case "workflow_list_tasks":
+		return s.toolWorkflowListTasks(ctx, rawArgs), nil
+	case "workflow_get_task":
+		return s.toolWorkflowGetTask(ctx, rawArgs), nil
+	case "workflow_submit_for_review":
+		return s.toolWorkflowSubmitForReview(ctx, rawArgs), nil
+	case "workflow_list_findings":
+		return s.toolWorkflowListFindings(ctx, rawArgs), nil
+	case "workflow_record_decision":
+		return s.toolWorkflowRecordDecision(ctx, rawArgs), nil
 	default:
 		return CallToolResult{}, &RPCError{
 			Code:    rpcErrInvalidParams,
@@ -913,4 +1043,108 @@ func normalizeNotifyLevel(raw string) string {
 	default:
 		return "info"
 	}
+}
+
+func (s *Server) toolWorkflowListTasks(ctx context.Context, _ json.RawMessage) CallToolResult {
+	if s.deps.ReviewLoop == nil {
+		return toolErrorResult("AgentDeck orchestration workflow service is unavailable")
+	}
+	res, err := s.deps.ReviewLoop.MCPListTasks(ctx)
+	if err != nil {
+		return toolErrorResult(fmt.Sprintf("failed to list orchestration tasks: %v", err))
+	}
+	return toolJSONResult(res)
+}
+
+func (s *Server) toolWorkflowGetTask(ctx context.Context, rawArgs json.RawMessage) CallToolResult {
+	if s.deps.ReviewLoop == nil {
+		return toolErrorResult("AgentDeck orchestration workflow service is unavailable")
+	}
+	var args struct {
+		TaskID string `json:"task_id"`
+	}
+	if err := decodeToolArgs(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+	taskID := strings.TrimSpace(args.TaskID)
+	if taskID == "" {
+		return toolErrorResult("task_id is required")
+	}
+	res, err := s.deps.ReviewLoop.MCPGetTask(ctx, taskID)
+	if err != nil {
+		return toolErrorResult(fmt.Sprintf("failed to get orchestration task: %v", err))
+	}
+	return toolJSONResult(res)
+}
+
+func (s *Server) toolWorkflowSubmitForReview(ctx context.Context, rawArgs json.RawMessage) CallToolResult {
+	if s.deps.ReviewLoop == nil {
+		return toolErrorResult("AgentDeck orchestration workflow service is unavailable")
+	}
+	var args struct {
+		TaskID string `json:"task_id"`
+	}
+	if err := decodeToolArgs(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+	taskID := strings.TrimSpace(args.TaskID)
+	if taskID == "" {
+		return toolErrorResult("task_id is required")
+	}
+	res, err := s.deps.ReviewLoop.MCPSubmitForReview(ctx, taskID)
+	if err != nil {
+		return toolErrorResult(fmt.Sprintf("failed to submit task for review: %v", err))
+	}
+	return toolJSONResult(res)
+}
+
+func (s *Server) toolWorkflowListFindings(ctx context.Context, rawArgs json.RawMessage) CallToolResult {
+	if s.deps.ReviewLoop == nil {
+		return toolErrorResult("AgentDeck orchestration workflow service is unavailable")
+	}
+	var args struct {
+		TaskID string `json:"task_id"`
+		Round  int    `json:"round"`
+	}
+	if err := decodeToolArgs(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+	taskID := strings.TrimSpace(args.TaskID)
+	if taskID == "" {
+		return toolErrorResult("task_id is required")
+	}
+	if args.Round < 0 {
+		return toolErrorResult("round must be >= 0")
+	}
+	res, err := s.deps.ReviewLoop.MCPListFindings(ctx, taskID, args.Round)
+	if err != nil {
+		return toolErrorResult(fmt.Sprintf("failed to list task findings: %v", err))
+	}
+	return toolJSONResult(res)
+}
+
+func (s *Server) toolWorkflowRecordDecision(ctx context.Context, rawArgs json.RawMessage) CallToolResult {
+	if s.deps.ReviewLoop == nil {
+		return toolErrorResult("AgentDeck orchestration workflow service is unavailable")
+	}
+	var args struct {
+		TaskID   string `json:"task_id"`
+		Decision string `json:"decision"`
+	}
+	if err := decodeToolArgs(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+	taskID := strings.TrimSpace(args.TaskID)
+	if taskID == "" {
+		return toolErrorResult("task_id is required")
+	}
+	decision := strings.TrimSpace(args.Decision)
+	if decision == "" {
+		return toolErrorResult("decision is required")
+	}
+	res, err := s.deps.ReviewLoop.MCPRecordDecision(ctx, taskID, decision)
+	if err != nil {
+		return toolErrorResult(fmt.Sprintf("failed to record task decision: %v", err))
+	}
+	return toolJSONResult(res)
 }

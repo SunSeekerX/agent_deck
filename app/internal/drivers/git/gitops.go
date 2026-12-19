@@ -658,6 +658,10 @@ func CreateWorktree(ctx context.Context, opts CreateWorktreeOptions) (CreateWork
 		return CreateWorktreeResult{}, formatGitError("worktree add", res, rerr)
 	}
 
+	if !target.isWSL {
+		relativizeLinkedWorktreeGitDir(ctx, wtHost)
+	}
+
 	out := CreateWorktreeResult{
 		RepoRoot:     repoRoot,
 		WorktreePath: wtHost,
@@ -680,6 +684,69 @@ func CreateWorktree(ctx context.Context, opts CreateWorktreeOptions) (CreateWork
 		}
 	}
 	return out, nil
+}
+
+// relativizeLinkedWorktreeGitDir rewrites a non-WSL linked worktree's `.git` pointer file to a
+// relative POSIX-slash `gitdir:` path whenever both paths share the same volume, validating with
+// `git rev-parse --is-inside-work-tree` (and restoring on failure). Leaving
+// `<repo>/.git/worktrees/<name>/gitdir` intact keeps `git worktree list/remove` compatible with
+// Git < 2.48 (e.g. Ubuntu 22.04/24.04) and Windows Git alike while allowing WSL Linux Git to
+// operate seamlessly inside `/mnt/<drive>/...` linked worktrees.
+func relativizeLinkedWorktreeGitDir(ctx context.Context, wtHost string) {
+	wtAbs, err := filepath.Abs(strings.TrimSpace(wtHost))
+	if err != nil || wtAbs == "" {
+		return
+	}
+	if resolved, rerr := filepath.EvalSymlinks(wtAbs); rerr == nil {
+		wtAbs = resolved
+	}
+	wtDotGit := filepath.Join(wtAbs, ".git")
+	origDotGit, err := os.ReadFile(wtDotGit)
+	if err != nil {
+		return
+	}
+	line := strings.TrimSpace(firstNonEmptyLine(string(origDotGit)))
+	if !strings.HasPrefix(line, "gitdir:") {
+		return
+	}
+	rawGitDir := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+	if rawGitDir == "" {
+		return
+	}
+	gitDirPath := filepath.FromSlash(rawGitDir)
+	if !filepath.IsAbs(gitDirPath) && !isWindowsDrivePath(gitDirPath) {
+		gitDirPath = filepath.Join(wtAbs, gitDirPath)
+	}
+	wtGitDirAbs, err := filepath.Abs(gitDirPath)
+	if err != nil || wtGitDirAbs == "" {
+		return
+	}
+	if resolved, rerr := filepath.EvalSymlinks(wtGitDirAbs); rerr == nil {
+		wtGitDirAbs = resolved
+	}
+	if !strings.EqualFold(filepath.VolumeName(wtAbs), filepath.VolumeName(wtGitDirAbs)) {
+		return
+	}
+
+	relGitDir, err := filepath.Rel(wtAbs, wtGitDirAbs)
+	if err != nil {
+		return
+	}
+	relGitDirPOSIX := filepath.ToSlash(relGitDir)
+	if relGitDirPOSIX == "" || strings.HasPrefix(relGitDirPOSIX, "/") || isWindowsDrivePath(relGitDirPOSIX) {
+		return
+	}
+
+	newDotGit := []byte("gitdir: " + relGitDirPOSIX + "\n")
+	if err := writeFilePreservingHidden(wtDotGit, newDotGit); err != nil {
+		return
+	}
+
+	wtTarget := resolveGitTarget(wtAbs)
+	if chkRes, chkErr := runGit(ctx, wtTarget, "rev-parse", "--is-inside-work-tree"); chkErr != nil || strings.TrimSpace(chkRes.stdout) != "true" {
+		_ = writeFilePreservingHidden(wtDotGit, origDotGit)
+		return
+	}
 }
 
 // listWorktreesRaw enumerates registered worktrees with a single `git worktree list --porcelain`
@@ -1333,6 +1400,9 @@ func BuildAgentPromptCommandForShell(agentID, prompt string, isPowerShell bool) 
 		if cleanPrompt == "" {
 			return "codex"
 		}
+		if strings.HasPrefix(cleanPrompt, "-") {
+			return "codex -- " + quote(cleanPrompt)
+		}
 		return "codex " + quote(cleanPrompt)
 	case "gemini":
 		if cleanPrompt == "" {
@@ -1344,7 +1414,7 @@ func BuildAgentPromptCommandForShell(agentID, prompt string, isPowerShell bool) 
 			return "opencode"
 		}
 		return "opencode --prompt " + quote(cleanPrompt)
-	case "agy", "antigravity":
+	case "agy", "antigravity", "antigravity_cli":
 		if cleanPrompt == "" {
 			return "agy"
 		}

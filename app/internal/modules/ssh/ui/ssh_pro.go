@@ -2,11 +2,14 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,6 +20,7 @@ import (
 	termkit "agent_deck/internal/drivers/terminal/kit"
 	"agent_deck/internal/kit/fuzzy"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/uistore"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/vt"
 	"github.com/egoist/mygo"
@@ -26,26 +30,32 @@ import (
 // --- 专业运维扩展模态与抽屉状态结构体 ---
 
 type sshKeyVaultModalState struct {
-	Open                 bool
-	Tab                  int // 0=密钥列表, 1=生成新密钥, 2=导入私钥, 3=已知主机(known_hosts)
-	NewName              string
-	NewType              string // ed25519 | rsa
-	NewPass              string
-	ImportName           string
-	ImportPath           string
-	ImportPass           string
-	DeployKeyID          string
-	DeployHostID         string
-	KnownHosts           []sshcore.LocalKnownHostRecord
-	KnownHostsLoaded     bool
-	KnownHostsMalformed  int
-	KnownHostFilter      string
-	KnownHostRemoveLine  int
-	KnownHostConfirmTail string
-	Busy                 bool
-	Deploying            bool
-	ErrMsg               string
-	StatusMsg            string
+	Open                   bool
+	Tab                    int // 0=密钥列表, 1=生成新密钥, 2=导入私钥, 3=已知主机(known_hosts)
+	NewName                string
+	NewType                string // ed25519 | rsa
+	NewPass                string
+	ImportName             string
+	ImportPath             string
+	ImportPass             string
+	DeployKeyID            string
+	DeployHostID           string
+	KnownHostsSource       int // 0=AgentDeck 已信任(ssh_known_hosts), 1=本地 ~/.ssh/known_hosts
+	AppKnownHosts          []sshcore.KnownHostEntry
+	AppKnownHostsLoaded    bool
+	AppKnownHostsRev       uint64
+	AppKnownHostResetting  string
+	AppKnownHostRemoveAddr string
+	KnownHosts             []sshcore.LocalKnownHostRecord
+	KnownHostsLoaded       bool
+	KnownHostsMalformed    int
+	KnownHostFilter        string
+	KnownHostRemoveLine    int
+	KnownHostConfirmTail   string
+	Busy                   bool
+	Deploying              bool
+	ErrMsg                 string
+	StatusMsg              string
 }
 
 type sshChallengeResponse struct {
@@ -812,6 +822,7 @@ func (a *Module) openKeyVaultModal() {
 	if defHost == "" && len(ws.hosts) > 0 {
 		defHost = ws.hosts[0].ID
 	}
+	ws.knownHostsLoad.Cancel()
 	ws.keyVaultModal = sshKeyVaultModalState{
 		Open:         true,
 		Tab:          0,
@@ -992,6 +1003,224 @@ func (a *Module) findVaultKey(id string) (sshcore.SSHKeyRecord, bool) {
 	return sshcore.SSHKeyRecord{}, false
 }
 
+func (a *Module) loadAppKnownHosts() {
+	ws := a.sshWS
+	if ws == nil {
+		return
+	}
+	m := &ws.keyVaultModal
+	if a.isDemo() {
+		now := time.Now().UnixMilli()
+		m.AppKnownHosts = []sshcore.KnownHostEntry{
+			{HostAddr: "10.20.0.18:22", KeyType: "ssh-ed25519", Fingerprint: "SHA256:DemoEdgeNodeFingerprint00000000000000000001", AddedAt: now - 3600_000},
+			{HostAddr: "198.51.100.42:2222", KeyType: "ssh-ed25519", Fingerprint: "SHA256:DemoBuildHostFingerprint0000000000000000002", AddedAt: now - 600_000},
+		}
+		m.AppKnownHostsLoaded = true
+		return
+	}
+	if ws.pool == nil {
+		m.AppKnownHosts = nil
+		m.AppKnownHostsLoaded = true
+		return
+	}
+	pool := ws.pool
+	type result struct {
+		hosts []sshcore.KnownHostEntry
+		err   error
+	}
+	uistore.RunLatest(&ws.knownHostsLoad, context.Background(), a.updateUI, func(context.Context) result {
+		hosts, err := pool.ListKnownHosts()
+		return result{hosts, err}
+	}, func(res result) {
+		if a.sshWS != ws || !m.Open {
+			return
+		}
+		if res.err != nil {
+			m.ErrMsg = i18n.FormatError(res.err)
+		} else {
+			m.AppKnownHosts = res.hosts
+			m.AppKnownHostsLoaded = true
+			m.AppKnownHostsRev++
+		}
+		a.bumpModal()
+	})
+}
+
+// 写入成功后的失配清理和列表刷新统一由连接池变更通知触发。
+func (a *Module) deleteKnownHostAsync(addr string, done func(error)) {
+	ws := a.sshWS
+	if a.isDemo() {
+		m := &ws.keyVaultModal
+		for i, r := range m.AppKnownHosts {
+			if r.HostAddr == addr {
+				m.AppKnownHosts = append(m.AppKnownHosts[:i], m.AppKnownHosts[i+1:]...)
+				break
+			}
+		}
+		a.clearHostKeyMismatchState(addr)
+		done(nil)
+		return
+	}
+	if ro := a.sshStorageReadOnlyErr(); ro != "" {
+		done(errors.New(ro))
+		return
+	}
+	pool := ws.pool
+	go func() {
+		err := pool.DeleteKnownHostAddr(addr)
+		a.updateUI(func() {
+			if a.sshWS == ws {
+				done(err)
+			}
+		})
+	}()
+}
+
+func (a *Module) confirmRemoveAppKnownHost(addr string) {
+	m := &a.sshWS.keyVaultModal
+	if m.AppKnownHostResetting != "" {
+		return
+	}
+	m.AppKnownHostResetting = addr
+	m.ErrMsg, m.StatusMsg = "", ""
+	a.bumpModal()
+	a.deleteKnownHostAsync(addr, func(err error) {
+		if !m.Open || m.AppKnownHostResetting != addr {
+			return
+		}
+		m.AppKnownHostResetting = ""
+		if m.AppKnownHostRemoveAddr != addr {
+			a.bumpModal()
+			return
+		}
+		m.AppKnownHostRemoveAddr = ""
+		if err != nil {
+			m.ErrMsg = i18n.FormatError(err)
+		} else {
+			m.StatusMsg = i18n.Tf("t_ssh_known_hosts_app_removed_ok", i18n.Args{"host": a.maskSSHEndpoint(addr)})
+		}
+		a.bumpModal()
+	})
+}
+
+func sshHostAddress(h sshcore.HostProfile) string {
+	return net.JoinHostPort(strings.TrimSpace(h.Host), strconv.Itoa(h.EffectivePort()))
+}
+
+// 会话内按信任记录的地址分配唯一编号，避免短哈希碰撞或从编号反查 IP。
+func (a *Module) sshHostPrefix(addr string) string {
+	if !a.privacyMask() {
+		return ""
+	}
+	labels := a.sshWS.hostLabels
+	if labels[addr] == "" {
+		labels[addr] = fmt.Sprintf("#%03d ", len(labels)+1)
+	}
+	return labels[addr]
+}
+
+func (a *Module) sshHostLabel(h sshcore.HostProfile) string {
+	return a.sshHostPrefix(sshHostAddress(h)) + a.sshHostName(h)
+}
+
+func (a *Module) sshHostName(h sshcore.HostProfile) string {
+	name := firstNonEmpty(h.Name, h.Host)
+	if !a.privacyMask() {
+		return name
+	}
+	if h.EffectiveProtocol() != sshcore.ProtocolSSH {
+		return a.maskFreeText(name)
+	}
+	addr := sshHostAddress(h)
+	label := a.formatHostKeyBadgeName(name, addr)
+	if label == "" {
+		label = a.maskHostOrDomain(h.Host)
+	}
+	return label
+}
+
+func (a *Module) sshTabStatus(tab *sshTerminalTab) string {
+	if tab.HostKeyChanged != nil && a.privacyMask() {
+		return a.sshConnectionError(tab.HostKeyChanged)
+	}
+	return tab.StatusText
+}
+
+func (a *Module) sshConnectionError(err error) string {
+	if !a.privacyMask() {
+		return i18n.FormatError(err)
+	}
+	if hk, ok := sshcore.AsHostKeyChangedError(err); ok {
+		host := a.formatHostKeyDisplay(hk.HostName, hk.HostAddr)
+		if le, ok := err.(*i18n.LocalizedError); ok && le.Code == "t_err_ssh_hostkey_concurrent_changed" {
+			return i18n.Tf(le.Code, i18n.Args{"host": host})
+		}
+		return host + " · " + i18n.T("t_ssh_hostkey_changed_modal_title")
+	}
+	if errors.Is(err, sshcore.ErrHostKeyRejected) {
+		return i18n.T("t_ssh_hostkey_reject_btn")
+	}
+	return a.maskFreeText(i18n.FormatError(err))
+}
+
+// formatHostKeyBadgeName 返回经隐私脱敏且去重于裸地址的主机名标签，供指纹核验弹窗顶部快速识别目标主机。
+func (a *Module) formatHostKeyBadgeName(hostName, hostAddr string) string {
+	rawAddr := strings.TrimSpace(hostAddr)
+	nameRaw := strings.TrimSpace(hostName)
+	if nameRaw == "" || strings.EqualFold(nameRaw, rawAddr) {
+		return ""
+	}
+	if hOnly, _, err := net.SplitHostPort(rawAddr); err == nil && strings.EqualFold(nameRaw, hOnly) {
+		return ""
+	}
+	nameDisp := a.maskFreeText(nameRaw)
+	if nameDisp == "" || strings.EqualFold(nameDisp, a.maskSSHEndpoint(rawAddr)) {
+		return ""
+	}
+	return nameDisp
+}
+
+// formatHostKeyDisplay 组合经隐私脱敏后的主机名称与地址，确保隐私模式下既不泄露真实 IP/域名，也能在多主机排队核验时明确区分目标主机。
+func (a *Module) formatHostKeyDisplay(hostName, hostAddr string) string {
+	addrDisp := a.sshHostPrefix(hostAddr) + a.maskSSHEndpoint(hostAddr)
+	if nameDisp := a.formatHostKeyBadgeName(hostName, hostAddr); nameDisp != "" {
+		return fmt.Sprintf("%s (%s)", nameDisp, addrDisp)
+	}
+	return addrDisp
+}
+
+// buildHostNameByAddrMap 构建 host:port -> 主机显示名 的 O(1) 查表映射，便于在已信任指纹列表中识别对应主机
+func (a *Module) buildHostNameByAddrMap() map[string]string {
+	ws := a.sshWS
+	if ws == nil || len(ws.hosts) == 0 {
+		return nil
+	}
+	folderByID := make(map[string]sshcore.Folder, len(ws.folders))
+	for _, f := range ws.folders {
+		folderByID[f.ID] = f
+	}
+	out := make(map[string]string, len(ws.hosts))
+	for _, h := range ws.hosts {
+		if h.EffectiveProtocol() != sshcore.ProtocolSSH {
+			continue
+		}
+		eff, _ := sshcore.ResolveEffectiveHostWithMap(h, folderByID)
+		addr := strings.ToLower(sshHostAddress(eff))
+		name := strings.TrimSpace(h.Name)
+		if addr == "" || name == "" || strings.EqualFold(name, strings.TrimSpace(eff.Host)) || strings.EqualFold(name, addr) {
+			continue
+		}
+		if prev, ok := out[addr]; ok && prev != name {
+			if !strings.Contains(prev, name) {
+				out[addr] = prev + ", " + name
+			}
+		} else {
+			out[addr] = name
+		}
+	}
+	return out
+}
+
 func (a *Module) loadLocalKnownHosts() {
 	ws := a.sshWS
 	if ws == nil {
@@ -1032,6 +1261,10 @@ func (a *Module) confirmRemoveLocalKnownHost(rec sshcore.LocalKnownHostRecord) {
 		m.ErrMsg = i18n.T("t_ssh_known_hosts_tail6_mismatch")
 		return
 	}
+	hostDisp := rec.HostDisplay
+	if !rec.Hashed {
+		hostDisp = a.maskSSHEndpoint(hostDisp)
+	}
 	if a.isDemo() {
 		out := make([]sshcore.LocalKnownHostRecord, 0, len(m.KnownHosts))
 		for _, r := range m.KnownHosts {
@@ -1042,7 +1275,7 @@ func (a *Module) confirmRemoveLocalKnownHost(rec sshcore.LocalKnownHostRecord) {
 		m.KnownHosts = out
 		m.KnownHostRemoveLine = 0
 		m.KnownHostConfirmTail = ""
-		m.StatusMsg = i18n.Tf("t_ssh_known_hosts_removed_ok", i18n.Args{"host": rec.HostDisplay})
+		m.StatusMsg = i18n.Tf("t_ssh_known_hosts_removed_ok", i18n.Args{"host": hostDisp})
 		return
 	}
 	if err := sshcore.RemoveKnownHostLineVerified("", rec.LineNumber, tail); err != nil {
@@ -1051,7 +1284,7 @@ func (a *Module) confirmRemoveLocalKnownHost(rec sshcore.LocalKnownHostRecord) {
 	}
 	m.KnownHostRemoveLine = 0
 	m.KnownHostConfirmTail = ""
-	m.StatusMsg = i18n.Tf("t_ssh_known_hosts_removed_ok", i18n.Args{"host": rec.HostDisplay})
+	m.StatusMsg = i18n.Tf("t_ssh_known_hosts_removed_ok", i18n.Args{"host": hostDisp})
 	a.loadLocalKnownHosts()
 }
 

@@ -278,27 +278,39 @@ func (m *Module) resolveSessionReader() model.SessionReader {
 	return nil
 }
 
-func (m *Module) buildLocalMCPServer() *mcpserver.Server {
-	return m.buildLocalMCPServerWithHub(nil)
+func (m *Module) dataDir() string {
+	return m.dataDirForHub(m.hub())
 }
 
-func (m *Module) buildLocalMCPServerWithHub(hub *storage.Hub) *mcpserver.Server {
+func (m *Module) dataDirForHub(hub *storage.Hub) string {
+	if hub != nil {
+		if root := strings.TrimSpace(hub.Layout.Root); root != "" && root != ":memory:" {
+			return root
+		}
+	}
+	if m.host != nil {
+		if dir := strings.TrimSpace(m.host.DataDir()); dir != "" && dir != ":memory:" {
+			return dir
+		}
+	}
+	return ""
+}
+
+func (m *Module) buildLocalMCPServer() *mcpserver.Server {
+	return m.buildLocalMCPServerWithHub(nil, strings.TrimSpace(m.cfg().MCPServerAuthToken))
+}
+
+func (m *Module) buildLocalMCPServerWithHub(hub *storage.Hub, authToken string) *mcpserver.Server {
 	if hub == nil {
 		hub = m.hub()
 	}
-	dataDir := ""
-	if hub != nil {
-		dataDir = strings.TrimSpace(hub.Layout.Root)
-	}
-	if dataDir == "" && m.host != nil {
-		dataDir = strings.TrimSpace(m.host.DataDir())
-	}
+	dataDir := m.dataDirForHub(hub)
 	return mcpserver.New(mcpserver.Dependencies{
 		Hub:           hub,
 		DataDir:       dataDir,
 		Sessions:      m.resolveSessionReader(),
 		ServerVersion: updater.DisplayVersion(),
-		AuthToken:     strings.TrimSpace(m.cfg().MCPServerAuthToken),
+		AuthToken:     strings.TrimSpace(authToken),
 		NotifyDesktop: func(_ context.Context, in mcpserver.NotifyInput) error {
 			m.updateUI(func() {
 				if m.host == nil {
@@ -344,7 +356,9 @@ func (m *Module) buildLocalMCPServerWithHub(hub *storage.Hub) *mcpserver.Server 
 			})
 			return nil
 		},
-		ScanPorts: sysnet.ScanListeningPorts,
+		ScanPorts:   sysnet.ScanListeningPorts,
+		ReviewLoop:  &reviewLoopMCPBridge{host: m.host},
+		OnAgentHook: m.publishAgentHookEvent,
 	})
 }
 
@@ -354,8 +368,11 @@ func (m *Module) Start() error {
 }
 
 func (m *Module) startWithHub(hub *storage.Hub) error {
+	return m.startWithHubAndAddr(hub, m.cfg().EffectiveMCPServerAddr(), strings.TrimSpace(m.cfg().MCPServerAuthToken))
+}
+
+func (m *Module) startWithHubAndAddr(hub *storage.Hub, addr, authToken string) error {
 	st := m.ensureState()
-	addr := m.cfg().EffectiveMCPServerAddr()
 	normAddr, err := mcpserver.ValidateLoopbackAddr(addr)
 	if err != nil {
 		st.running = false
@@ -380,7 +397,7 @@ func (m *Module) startWithHub(hub *storage.Hub) error {
 	}
 	_ = m.Stop()
 
-	srv := m.buildLocalMCPServerWithHub(hub)
+	srv := m.buildLocalMCPServerWithHub(hub, authToken)
 	if err := srv.StartHTTP(normAddr); err != nil {
 		st.srv = nil
 		st.running = false
@@ -396,6 +413,79 @@ func (m *Module) startWithHub(hub *storage.Hub) error {
 	m.statusRev.Bump()
 	m.snippetRev.Bump()
 	return nil
+}
+
+func generateHookBearerToken() (string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+// HookCoordFilePath returns the per-instance loopback hook coordinate file path.
+func (m *Module) HookCoordFilePath() string {
+	dir := m.dataDir()
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "hook_endpoint.json")
+}
+
+// EnsureHookReceiver starts the loopback HTTP hook receiver when stopped, ensures a
+// cryptographically random Bearer token is configured, and returns the path of
+// <dataDir>/hook_endpoint.json written atomically with 0600 permissions.
+func (m *Module) EnsureHookReceiver() (string, error) {
+	st := m.ensureState()
+	tok := strings.TrimSpace(m.cfg().MCPServerAuthToken)
+	if tok == "" && m.host == nil {
+		tok = strings.TrimSpace(st.authTokenDraft)
+	}
+	generatedTok := false
+	if tok == "" {
+		var err error
+		tok, err = generateHookBearerToken()
+		if err != nil {
+			return "", fmt.Errorf("generate hook receiver bearer token: %w", err)
+		}
+		generatedTok = true
+		st.authTokenDraft = tok
+		if m.host != nil {
+			m.host.UpdateConfig(func(c *appcfg.Config) {
+				c.MCPServerAuthToken = tok
+			})
+			m.host.SaveConfigAsync()
+		}
+	}
+
+	if m.Running() {
+		if generatedTok {
+			if st.srv != nil {
+				st.srv.SetAuthToken(tok)
+			}
+			m.statusRev.Bump()
+			m.snippetRev.Bump()
+		}
+		return m.HookCoordFilePath(), nil
+	}
+
+	addr := strings.TrimSpace(m.cfg().MCPServerListenAddr)
+	if addr == "" {
+		addr = "127.0.0.1:0"
+	}
+	normAddr, err := mcpserver.ValidateLoopbackAddr(addr)
+	if err != nil {
+		return "", err
+	}
+	if err := m.startWithHubAndAddr(nil, normAddr, tok); err != nil {
+		if normAddr != "127.0.0.1:0" {
+			if fallbackErr := m.startWithHubAndAddr(nil, "127.0.0.1:0", tok); fallbackErr == nil {
+				return m.HookCoordFilePath(), nil
+			}
+		}
+		return "", err
+	}
+	return m.HookCoordFilePath(), nil
 }
 
 // Stop gracefully shuts down the local MCP HTTP server (idempotent).

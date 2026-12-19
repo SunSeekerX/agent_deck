@@ -52,6 +52,9 @@ import (
 )
 
 func main() {
+	if handled, code := handleEarlyHookAndSkillsCLI(os.Args[1:]); handled {
+		os.Exit(code)
+	}
 	termkit.EnsureConsoleCtrlCEnabled()
 	if handled, code := softwaremgr.HandleInternal(os.Args[1:]); handled {
 		os.Exit(code)

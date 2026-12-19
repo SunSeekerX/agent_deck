@@ -18,6 +18,7 @@ import (
 	"agent_deck/internal/drivers/terminal/kit"
 	"agent_deck/internal/drivers/terminal/native"
 	"agent_deck/internal/kit/i18n"
+	"agent_deck/internal/kit/uistore"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/egoist/mygo"
 )
@@ -1586,6 +1587,303 @@ func (m *Module) onTerminalPaneNotify(sessID, title, body string) {
 	m.syncTickHints()
 }
 
+const agentTurnSettlementGrace = 3 * time.Second
+
+func (m *Module) agentTurnSettlementDelay() time.Duration {
+	if m != nil && m.settlementGraceOverride > 0 {
+		return m.settlementGraceOverride
+	}
+	return agentTurnSettlementGrace
+}
+
+func (m *Module) scheduleAgentTurnSettlement(sessID string) {
+	if m == nil || strings.TrimSpace(sessID) == "" || m.quittingFlag.Load() {
+		return
+	}
+	m.settlementMu.Lock()
+	if m.settlementTimers == nil {
+		m.settlementTimers = make(map[string]*time.Timer)
+	}
+	if m.settlementTokens == nil {
+		m.settlementTokens = make(map[string]uint64)
+	}
+	if _, exists := m.settlementTimers[sessID]; exists {
+		m.settlementMu.Unlock()
+		return
+	}
+	tok := m.settlementTokens[sessID] + 1
+	m.settlementTokens[sessID] = tok
+	delay := m.agentTurnSettlementDelay()
+	m.settlementTimers[sessID] = time.AfterFunc(delay, func() {
+		if m.quittingFlag.Load() {
+			return
+		}
+		m.updateUI(func() {
+			m.settleAgentTurnIfCurrent(sessID, tok)
+		})
+	})
+	m.settlementMu.Unlock()
+}
+
+func (m *Module) settleAgentTurnIfCurrent(sessID string, tok uint64) {
+	if m == nil || m.quitting || m.quittingFlag.Load() {
+		return
+	}
+	m.settlementMu.Lock()
+	if m.settlementTokens[sessID] != tok {
+		m.settlementMu.Unlock()
+		return
+	}
+	delete(m.settlementTimers, sessID)
+	m.settlementMu.Unlock()
+
+	sess, isSvc := m.findSessionByIDAny(sessID)
+	if sess == nil || isSvc || sess.IsService || sess.Activity == "exited" {
+		return
+	}
+	if sess.HookState != "working" {
+		return
+	}
+	sess.HookState = "idle"
+	sess.WorkCyclePending = false
+	sess.RadarRevision++
+	if ap := sess.activePane(); ap != nil && ap.ActivityHint == "working" {
+		ap.ActivityHint = ""
+	}
+	if !hasExplicitTerminalAlert(sess) && sess.Activity == "working" {
+		sess.Activity = "idle"
+	}
+	m.syncTickHints()
+	m.bumpSidebar()
+	m.bumpMain()
+}
+
+func (m *Module) cancelAgentTurnSettlement(sessID string) {
+	if m == nil || strings.TrimSpace(sessID) == "" {
+		return
+	}
+	m.settlementMu.Lock()
+	if m.settlementTokens == nil {
+		m.settlementTokens = make(map[string]uint64)
+	}
+	m.settlementTokens[sessID]++
+	if t := m.settlementTimers[sessID]; t != nil {
+		t.Stop()
+		delete(m.settlementTimers, sessID)
+	}
+	m.settlementMu.Unlock()
+}
+
+func (m *Module) cancelAllAgentTurnSettlements() {
+	if m == nil {
+		return
+	}
+	m.settlementMu.Lock()
+	for id, t := range m.settlementTimers {
+		if t != nil {
+			t.Stop()
+		}
+		if m.settlementTokens != nil {
+			m.settlementTokens[id]++
+		}
+		delete(m.settlementTimers, id)
+	}
+	m.settlementMu.Unlock()
+}
+
+func (m *Module) publishTerminalProgramStatusEvent(sess *terminalSession, pane *terminalPane, rep termkit.ProgramStatusReport, at time.Time) {
+	if m == nil || m.host == nil || sess == nil {
+		return
+	}
+	bus := m.host.Events()
+	if bus == nil {
+		return
+	}
+	state := strings.ToLower(strings.TrimSpace(string(rep.State)))
+	if rep.State == termkit.ProgramStatusClear || state == "" {
+		state = "idle"
+	}
+	workDir := ""
+	if pane != nil {
+		workDir, _ = m.effectiveTerminalPaneLiveDir(sess, pane)
+	}
+	agentID := firstNonEmpty(
+		normalizeTerminalAgentID(rep.App),
+		normalizeTerminalAgentID(sess.AgentID),
+		strings.TrimSpace(sess.AgentID),
+		strings.TrimSpace(rep.App),
+	)
+	uistore.Publish(bus, host.TerminalProgramStatusEvent{
+		SessionID: sess.ID,
+		AgentID:   agentID,
+		WorkDir:   workDir,
+		State:     state,
+		Kind:      strings.TrimSpace(rep.Kind),
+		Title:     strings.TrimSpace(rep.Title),
+		Message:   strings.TrimSpace(rep.Message),
+		At:        at,
+	})
+}
+
+func (m *Module) sessionMatchesWorkDirKey(s *terminalSession, targetKey string) bool {
+	if s == nil || targetKey == "" {
+		return false
+	}
+	for _, pid := range orderedTerminalPaneIDs(s) {
+		p := s.Panes[pid]
+		if p == nil {
+			continue
+		}
+		liveDir, distro := m.effectiveTerminalPaneLiveDir(s, p)
+		if liveDir == "" {
+			continue
+		}
+		ck := normalizeOccupancyDirKey(liveDir, distro)
+		if ck == targetKey || isOccupancyKeyWithinTarget(targetKey, ck) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Module) matchSessionForAgentHook(ev host.AgentProgramHookEvent) *terminalSession {
+	if sid := strings.TrimSpace(ev.SessionID); sid != "" {
+		if sess, isSvc := m.findSessionByIDAny(sid); sess != nil && !isSvc && !sess.IsService {
+			return sess
+		}
+	}
+	targetKey := normalizeOccupancyDirKey(ev.WorkDir, "")
+	if targetKey == "" {
+		return nil
+	}
+	if active := m.activeTerminalSession(); active != nil && !active.IsService && m.sessionMatchesWorkDirKey(active, targetKey) {
+		return active
+	}
+	return nil
+}
+
+func (m *Module) onAgentProgramHook(ev host.AgentProgramHookEvent) {
+	if m == nil || m.quitting || m.quittingFlag.Load() {
+		return
+	}
+	sess := m.matchSessionForAgentHook(ev)
+	if sess == nil || sess.IsService || sess.Activity == "exited" {
+		return
+	}
+	state := strings.ToLower(strings.TrimSpace(ev.State))
+	if state == "" {
+		return
+	}
+	m.cancelAgentTurnSettlement(sess.ID)
+	now := ev.ReceivedAt
+	if now.IsZero() {
+		now = time.Now()
+	}
+	pane := sess.activePane()
+	sess.HookState = state
+	sess.HookAgentID = firstNonEmpty(strings.TrimSpace(ev.AgentID), sess.HookAgentID)
+	sess.HookEventAt = now
+	sess.RadarRevision++
+
+	switch state {
+	case "working":
+		if pane != nil {
+			pane.ActivityHint = "working"
+		}
+		sess.Activity = "working"
+		sess.EverWorked = true
+		sess.WorkCyclePending = true
+		sess.NeedsAttention = false
+		sess.AttentionReason = ""
+		sess.AttentionKind = ""
+		sess.LastOutputAt = now
+
+	case "waiting":
+		if pane != nil {
+			pane.ActivityHint = "attention"
+		}
+		sess.WorkCyclePending = false
+		focusedNow := m.isSessionDirectlyFocused(sess.ID)
+		reason := firstNonEmpty(strings.TrimSpace(ev.Message), strings.TrimSpace(ev.ToolName), i18n.T("t_termcmd_radar_waiting_reason"))
+		if !focusedNow {
+			sess.Activity = "attention"
+			sess.NeedsAttention = true
+			sess.AttentionKind = "action_required"
+			sess.AttentionReason = reason
+			sess.AttentionAt = now
+			m.emitTerminalGentleReminder(sess, "action_required", ev.ToolName, ev.Message, false)
+		} else {
+			sess.Activity = "idle"
+			m.emitTerminalGentleReminder(sess, "action_required", ev.ToolName, ev.Message, true)
+		}
+
+	case "done":
+		if pane != nil {
+			pane.ActivityHint = "attention"
+			if pane.Progress.State != termkit.ProgressCleared {
+				pane.Progress = termkit.ProgressReport{}
+				m.syncTaskbarProgress()
+			}
+		}
+		prev := sess.Activity
+		if prev != "working" && !sess.WorkCyclePending {
+			sess.Activity = "idle"
+		} else {
+			sess.WorkCyclePending = false
+			focusedNow := m.isSessionDirectlyFocused(sess.ID)
+			reason := firstNonEmpty(strings.TrimSpace(ev.Message), i18n.T("t_termcmd_radar_ready_reason"))
+			if !focusedNow {
+				sess.Activity = "attention"
+				sess.NeedsAttention = true
+				sess.AttentionKind = "ready"
+				sess.AttentionReason = reason
+				sess.AttentionAt = now
+				m.emitTerminalGentleReminder(sess, "ready", "", ev.Message, false)
+			} else {
+				sess.Activity = "idle"
+				if prev == "working" {
+					m.emitTerminalGentleReminder(sess, "ready", "", ev.Message, true)
+				}
+			}
+		}
+
+	case "error":
+		if pane != nil {
+			pane.ActivityHint = "attention"
+			if pane.Progress.State != termkit.ProgressCleared {
+				pane.Progress = termkit.ProgressReport{State: termkit.ProgressError, Percent: max(pane.Progress.Percent, 10)}
+				m.syncTaskbarProgress()
+			}
+		}
+		sess.WorkCyclePending = false
+		focusedNow := m.isSessionDirectlyFocused(sess.ID)
+		reason := firstNonEmpty(strings.TrimSpace(ev.Message), i18n.T("t_term_alert_desc_exit"))
+		if !focusedNow {
+			sess.Activity = "attention"
+			sess.NeedsAttention = true
+			sess.AttentionKind = "exit_error"
+			sess.AttentionReason = reason
+			sess.AttentionAt = now
+			m.emitTerminalGentleReminder(sess, "exit_error", "", ev.Message, false)
+		} else {
+			sess.Activity = "idle"
+			m.emitTerminalGentleReminder(sess, "exit_error", "", ev.Message, true)
+		}
+
+	case "idle":
+		if pane != nil {
+			pane.ActivityHint = ""
+		}
+		if !hasExplicitTerminalAlert(sess) && sess.Activity == "working" {
+			sess.Activity = "idle"
+		}
+	}
+
+	m.syncTickHints()
+	m.bumpSidebar()
+	m.bumpMain()
+}
+
 func (m *Module) onTerminalPaneProgramStatus(sessID string, pane *terminalPane, rep termkit.ProgramStatusReport) {
 	sess := m.findTerminalSession(sessID)
 	if sess == nil || sess.IsService {
@@ -1596,8 +1894,11 @@ func (m *Module) onTerminalPaneProgramStatus(sessID string, pane *terminalPane, 
 	}
 	sess.RadarRevision++
 	now := time.Now()
+	defer m.publishTerminalProgramStatusEvent(sess, pane, rep, now)
+
 	switch rep.State {
 	case termkit.ProgramStatusWorking:
+		m.cancelAgentTurnSettlement(sess.ID)
 		if pane != nil {
 			pane.ActivityHint = "working"
 			if rep.HasProgress {
@@ -1615,6 +1916,9 @@ func (m *Module) onTerminalPaneProgramStatus(sessID string, pane *terminalPane, 
 		m.syncTickHints()
 
 	case termkit.ProgramStatusWaiting:
+		// OSC 7501 waiting (e.g. AGY approval/question) always elevates to attention even when Hook still says working.
+		m.cancelAgentTurnSettlement(sess.ID)
+		sess.HookState = "waiting"
 		if pane != nil {
 			pane.ActivityHint = "attention"
 		}
@@ -1635,12 +1939,18 @@ func (m *Module) onTerminalPaneProgramStatus(sessID string, pane *terminalPane, 
 		m.syncTickHints()
 
 	case termkit.ProgramStatusDone:
+		if pane != nil && pane.Progress.State != termkit.ProgressCleared {
+			pane.Progress = termkit.ProgressReport{}
+			m.syncTaskbarProgress()
+		}
+		if sess.HookState == "working" && sess.Activity == "working" {
+			m.scheduleAgentTurnSettlement(sess.ID)
+			m.syncTickHints()
+			return
+		}
+		m.cancelAgentTurnSettlement(sess.ID)
 		if pane != nil {
 			pane.ActivityHint = "attention"
-			if pane.Progress.State != termkit.ProgressCleared {
-				pane.Progress = termkit.ProgressReport{}
-				m.syncTaskbarProgress()
-			}
 		}
 		prev := sess.Activity
 		if prev != "working" && !sess.WorkCyclePending {
@@ -1667,6 +1977,8 @@ func (m *Module) onTerminalPaneProgramStatus(sessID string, pane *terminalPane, 
 		m.syncTickHints()
 
 	case termkit.ProgramStatusError:
+		m.cancelAgentTurnSettlement(sess.ID)
+		sess.HookState = "error"
 		if pane != nil {
 			pane.ActivityHint = "attention"
 			if pane.Progress.State != termkit.ProgressCleared {
@@ -1691,12 +2003,18 @@ func (m *Module) onTerminalPaneProgramStatus(sessID string, pane *terminalPane, 
 		m.syncTickHints()
 
 	case termkit.ProgramStatusIdle, termkit.ProgramStatusClear:
+		if pane != nil && rep.State == termkit.ProgramStatusClear && pane.Progress.State != termkit.ProgressCleared {
+			pane.Progress = termkit.ProgressReport{}
+			m.syncTaskbarProgress()
+		}
+		if sess.HookState == "working" && sess.Activity == "working" {
+			m.scheduleAgentTurnSettlement(sess.ID)
+			m.syncTickHints()
+			return
+		}
+		m.cancelAgentTurnSettlement(sess.ID)
 		if pane != nil {
 			pane.ActivityHint = ""
-			if rep.State == termkit.ProgramStatusClear && pane.Progress.State != termkit.ProgressCleared {
-				pane.Progress = termkit.ProgressReport{}
-				m.syncTaskbarProgress()
-			}
 		}
 		if !hasExplicitTerminalAlert(sess) && sess.Activity == "working" {
 			sess.Activity = "idle"
@@ -1718,6 +2036,8 @@ func (m *Module) onTerminalPaneExit(sessID string, code int) {
 	if sess == nil {
 		return
 	}
+	m.cancelAgentTurnSettlement(sess.ID)
+	sess.HookState = ""
 	prevWorked := sess.EverWorked || sess.Activity == "working"
 	sess.Activity = "exited"
 	sess.WorkCyclePending = false

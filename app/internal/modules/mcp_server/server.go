@@ -25,6 +25,9 @@ const (
 	// ProtocolVersion 为内置 MCP Server 默认协商协议版本
 	ProtocolVersion = "2024-11-05"
 
+	hookEndpointFileName = "hook_endpoint.json"
+	maxHookBodyBytes     = 256 * 1024
+
 	rpcErrParseError     = -32700
 	rpcErrInvalidRequest = -32600
 	rpcErrMethodNotFound = -32601
@@ -60,12 +63,13 @@ type Server struct {
 	deps  Dependencies
 	store SessionStore
 
-	mu        sync.Mutex
-	httpSrv   *http.Server
-	listener  net.Listener
-	bound     string
-	running   bool
-	authToken string
+	mu            sync.Mutex
+	httpSrv       *http.Server
+	listener      net.Listener
+	bound         string
+	running       bool
+	authToken     string
+	hookCoordPath string
 }
 
 // New 构造内置本地 MCP Server 实例
@@ -77,13 +81,21 @@ func New(deps Dependencies) *Server {
 	}
 }
 
-// SetAuthToken updates the optional local Bearer token enforced on /mcp and /notify.
+// SetAuthToken updates the optional local Bearer token enforced on /mcp, /notify, and /hook/.
 func (s *Server) SetAuthToken(token string) {
 	if s == nil {
 		return
 	}
+	clean := strings.TrimSpace(token)
 	s.mu.Lock()
-	s.authToken = strings.TrimSpace(token)
+	s.authToken = clean
+	if s.running && s.bound != "" {
+		if coordPath := s.hookEndpointFilePath(); coordPath != "" {
+			if writeHookEndpointFileAtomic(coordPath, s.bound, clean) == nil {
+				s.hookCoordPath = coordPath
+			}
+		}
+	}
 	s.mu.Unlock()
 }
 
@@ -461,7 +473,7 @@ func forwardRPCOverHTTP(ctx context.Context, client *http.Client, endpoint, auth
 	return trimmed, true, nil
 }
 
-// Handler 返回支持 POST /mcp（JSON-RPC 2.0）、POST /notify（本机 Hook 通知）与 GET /health 的 HTTP 处理器
+// Handler 返回支持 POST /mcp（JSON-RPC 2.0）、POST /notify（本机 Hook 通知）、POST /hook/<agent> 与 GET /health 的 HTTP 处理器
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/mcp", s.handleHTTPMCP)
@@ -473,6 +485,7 @@ func (s *Server) Handler() http.Handler {
 		http.NotFound(w, r)
 	})
 	mux.HandleFunc("/notify", s.handleHTTPNotify)
+	mux.HandleFunc("/hook/", s.handleHTTPHook)
 	mux.HandleFunc("/health", s.handleHTTPHealth)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !isAllowedHTTPHostHeader(r.Host) {
@@ -483,10 +496,15 @@ func (s *Server) Handler() http.Handler {
 			http.Error(w, "forbidden: loopback origin required", http.StatusForbidden)
 			return
 		}
-		if r.URL.Path != "/health" && !s.authorizeHTTPRequest(r) {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="AgentDeck MCP"`)
-			http.Error(w, "unauthorized: valid local MCP bearer token required", http.StatusUnauthorized)
-			return
+		if r.URL.Path != "/health" {
+			requireToken := strings.HasPrefix(r.URL.Path, "/hook/")
+			allowed, authenticated := s.authorizeHTTPRequest(r, requireToken)
+			if !allowed {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="AgentDeck MCP"`)
+				http.Error(w, "unauthorized: valid local MCP bearer token required", http.StatusUnauthorized)
+				return
+			}
+			r = r.WithContext(withHTTPTransport(r.Context(), authenticated))
 		}
 		mux.ServeHTTP(w, r)
 	})
@@ -532,23 +550,106 @@ func isJSONContentType(rawCT string) bool {
 	return strings.EqualFold(mediaType, "application/json")
 }
 
-func (s *Server) authorizeHTTPRequest(r *http.Request) bool {
+type httpTransportCtxKey struct{}
+
+type httpTransportAuthState struct {
+	authenticated bool
+}
+
+func withHTTPTransport(ctx context.Context, hasAuthToken bool) context.Context {
+	return context.WithValue(ctx, httpTransportCtxKey{}, httpTransportAuthState{
+		authenticated: hasAuthToken,
+	})
+}
+
+func isUnauthenticatedHTTPTransport(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	st, ok := ctx.Value(httpTransportCtxKey{}).(httpTransportAuthState)
+	return ok && !st.authenticated
+}
+
+func (s *Server) authorizeHTTPRequest(r *http.Request, requireToken bool) (allowed bool, authenticated bool) {
 	want := s.currentAuthToken()
 	if want == "" {
-		return true
+		return !requireToken, false
 	}
 	var cand string
 	if auth := strings.TrimSpace(r.Header.Get("Authorization")); auth != "" {
 		if len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
 			cand = strings.TrimSpace(auth[7:])
-		} else {
+		} else if !requireToken {
 			cand = auth
 		}
 	}
-	if cand == "" {
+	if cand == "" && !requireToken {
 		cand = strings.TrimSpace(r.Header.Get("X-AgentDeck-Token"))
 	}
-	return len(cand) == len(want) && subtle.ConstantTimeCompare([]byte(cand), []byte(want)) == 1
+	if cand == "" {
+		cand = strings.TrimSpace(r.Header.Get("X-AgentDeck-Hook-Token"))
+	}
+	ok := len(cand) == len(want) && subtle.ConstantTimeCompare([]byte(cand), []byte(want)) == 1
+	return ok, ok
+}
+
+type hookEndpointFilePayload struct {
+	Endpoint string `json:"endpoint"`
+	Token    string `json:"token,omitempty"`
+}
+
+func (s *Server) hookEndpointFilePath() string {
+	dir := strings.TrimSpace(s.effectiveDataDir())
+	if dir == "" || dir == ":memory:" {
+		return ""
+	}
+	return filepath.Join(dir, hookEndpointFileName)
+}
+
+func writeHookEndpointFileAtomic(path, boundAddr, token string) error {
+	if strings.TrimSpace(path) == "" || strings.TrimSpace(boundAddr) == "" {
+		return nil
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(hookEndpointFilePayload{
+		Endpoint: "http://" + strings.TrimSpace(boundAddr),
+		Token:    strings.TrimSpace(token),
+	})
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	tmp, err := os.CreateTemp(dir, ".hook_endpoint_tmp_*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmpPath, 0o600)
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // StartHTTP 启动严格限定于本机环回地址的 HTTP MCP + Hook 通知服务
@@ -580,6 +681,11 @@ func (s *Server) StartHTTP(addr string) error {
 	s.httpSrv = srv
 	s.bound = ln.Addr().String()
 	s.running = true
+	if coordPath := s.hookEndpointFilePath(); coordPath != "" {
+		if writeHookEndpointFileAtomic(coordPath, s.bound, s.authToken) == nil {
+			s.hookCoordPath = coordPath
+		}
+	}
 	s.mu.Unlock()
 
 	go func() {
@@ -588,13 +694,19 @@ func (s *Server) StartHTTP(addr string) error {
 			// 服务异常退出时同步清理运行态
 		}
 		s.mu.Lock()
+		var coordPath string
 		if s.httpSrv == srv {
 			s.running = false
 			s.httpSrv = nil
 			s.listener = nil
 			s.bound = ""
+			coordPath = s.hookCoordPath
+			s.hookCoordPath = ""
 		}
 		s.mu.Unlock()
+		if coordPath != "" {
+			_ = os.Remove(coordPath)
+		}
 	}()
 	return nil
 }
@@ -606,12 +718,17 @@ func (s *Server) Stop(ctx context.Context) error {
 	}
 	s.mu.Lock()
 	srv := s.httpSrv
+	coordPath := s.hookCoordPath
 	s.httpSrv = nil
 	s.listener = nil
 	s.bound = ""
 	s.running = false
+	s.hookCoordPath = ""
 	s.mu.Unlock()
 
+	if coordPath != "" {
+		_ = os.Remove(coordPath)
+	}
 	if srv == nil {
 		return nil
 	}
@@ -679,7 +796,11 @@ func (s *Server) handleHTTPMCP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed to read request body", http.StatusBadRequest)
 		return
 	}
-	respBytes, hasResp := s.HandleRPC(r.Context(), raw)
+	ctx := r.Context()
+	if _, ok := ctx.Value(httpTransportCtxKey{}).(httpTransportAuthState); !ok {
+		ctx = withHTTPTransport(ctx, false)
+	}
+	respBytes, hasResp := s.HandleRPC(ctx, raw)
 	if !hasResp {
 		w.WriteHeader(http.StatusAccepted)
 		return
@@ -745,6 +866,208 @@ func (s *Server) handleHTTPNotify(w http.ResponseWriter, r *http.Request) {
 		"title": title,
 		"level": level,
 	})
+}
+
+func (s *Server) handleHTTPHook(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !isJSONContentType(r.Header.Get("Content-Type")) {
+		http.Error(w, "unsupported media type: application/json required", http.StatusUnsupportedMediaType)
+		return
+	}
+	agentFromPath := strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/hook/"))
+	if agentFromPath == "" || strings.Contains(agentFromPath, "/") {
+		http.Error(w, "agent identifier is required in /hook/<agent>", http.StatusBadRequest)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxHookBodyBytes)
+	defer r.Body.Close()
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "hook payload exceeds 256 KiB limit", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "failed to read hook body", http.StatusBadRequest)
+		return
+	}
+	hp, err := decodeAgentHookPayload(agentFromPath, raw)
+	if err != nil {
+		http.Error(w, "invalid JSON payload", http.StatusBadRequest)
+		return
+	}
+	if s.deps.OnAgentHook != nil {
+		s.deps.OnAgentHook(hp)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":         true,
+		"agent_id":   hp.AgentID,
+		"session_id": hp.SessionID,
+		"event_name": hp.EventName,
+		"state":      hp.State,
+		"fully_idle": hp.FullyIdle,
+	})
+}
+
+type hookNestedPayload struct {
+	EventName         string `json:"eventName"`
+	EventSnake        string `json:"event_name"`
+	EventShort        string `json:"event"`
+	HookEvent         string `json:"hook_event_name"`
+	State             string `json:"state"`
+	ToolName          string `json:"toolName"`
+	ToolSnake         string `json:"tool_name"`
+	Tool              string `json:"tool"`
+	NativeID          string `json:"nativeId"`
+	NativeSnake       string `json:"native_id"`
+	ConversationID    string `json:"conversationId"`
+	ConversationSnake string `json:"conversation_id"`
+	ThreadID          string `json:"threadId"`
+	ThreadSnake       string `json:"thread_id"`
+	SessionID         string `json:"sessionId"`
+	SessionSnake      string `json:"session_id"`
+	WorkDir           string `json:"workDir"`
+	WorkDirSnake      string `json:"work_dir"`
+	CWD               string `json:"cwd"`
+	Message           string `json:"message"`
+	Reason            string `json:"reason"`
+	Prompt            string `json:"prompt"`
+	FullyIdle         *bool  `json:"fullyIdle"`
+	FullyIdleSnk      *bool  `json:"fully_idle"`
+}
+
+type hookHTTPBody struct {
+	AgentID      string          `json:"agentId"`
+	AgentIDSnake string          `json:"agent_id"`
+	SessionID    string          `json:"sessionId"`
+	SessionSnake string          `json:"session_id"`
+	EventName    string          `json:"eventName"`
+	EventSnake   string          `json:"event_name"`
+	EventShort   string          `json:"event"`
+	HookEvent    string          `json:"hook_event_name"`
+	State        string          `json:"state"`
+	ToolName     string          `json:"toolName"`
+	ToolSnake    string          `json:"tool_name"`
+	NativeID     string          `json:"nativeId"`
+	NativeSnake  string          `json:"native_id"`
+	WorkDir      string          `json:"workDir"`
+	WorkDirSnake string          `json:"work_dir"`
+	CWD          string          `json:"cwd"`
+	Message      string          `json:"message"`
+	FullyIdle    *bool           `json:"fullyIdle"`
+	FullyIdleSnk *bool           `json:"fully_idle"`
+	ReceivedAt   string          `json:"receivedAt"`
+	Payload      json.RawMessage `json:"payload"`
+}
+
+func decodeAgentHookPayload(agentFromPath string, raw []byte) (AgentHookPayload, error) {
+	var body hookHTTPBody
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return AgentHookPayload{}, err
+	}
+	var nested hookNestedPayload
+	if trimmed := bytes.TrimSpace(body.Payload); len(trimmed) > 0 && trimmed[0] == '{' {
+		_ = json.Unmarshal(trimmed, &nested)
+	}
+
+	agentID := strings.ToLower(firstNonEmptyHookStr(agentFromPath, body.AgentID, body.AgentIDSnake))
+	eventName := firstNonEmptyHookStr(
+		body.EventName, body.EventSnake, body.EventShort, body.HookEvent,
+		nested.EventName, nested.EventSnake, nested.EventShort, nested.HookEvent,
+	)
+	fullyIdlePtr := firstNonNilBool(body.FullyIdle, body.FullyIdleSnk, nested.FullyIdle, nested.FullyIdleSnk)
+	state, resolvedFullyIdle := normalizeAgentHookState(eventName, firstNonEmptyHookStr(body.State, nested.State), fullyIdlePtr)
+
+	receivedAt := time.Now().UTC()
+	if rawAt := strings.TrimSpace(body.ReceivedAt); rawAt != "" {
+		if parsed, err := time.Parse(time.RFC3339Nano, rawAt); err == nil {
+			receivedAt = parsed
+		} else if parsed, err := time.Parse(time.RFC3339, rawAt); err == nil {
+			receivedAt = parsed
+		}
+	}
+
+	return AgentHookPayload{
+		AgentID:   agentID,
+		SessionID: firstNonEmptyHookStr(body.SessionID, body.SessionSnake),
+		EventName: eventName,
+		State:     state,
+		ToolName:  firstNonEmptyHookStr(body.ToolName, body.ToolSnake, nested.ToolName, nested.ToolSnake, nested.Tool),
+		NativeID: firstNonEmptyHookStr(
+			body.NativeID, body.NativeSnake,
+			nested.NativeID, nested.NativeSnake,
+			nested.ConversationID, nested.ConversationSnake,
+			nested.ThreadID, nested.ThreadSnake,
+			nested.SessionID, nested.SessionSnake,
+		),
+		WorkDir:    firstNonEmptyHookStr(body.WorkDir, body.WorkDirSnake, body.CWD, nested.WorkDir, nested.WorkDirSnake, nested.CWD),
+		Message:    firstNonEmptyHookStr(body.Message, nested.Message, nested.Reason, nested.Prompt),
+		FullyIdle:  resolvedFullyIdle,
+		ReceivedAt: receivedAt,
+	}, nil
+}
+
+func normalizeAgentHookState(eventName, explicitState string, fullyIdle *bool) (string, bool) {
+	norm := strings.NewReplacer("_", "", "-", "", " ", "").Replace(strings.ToLower(strings.TrimSpace(eventName)))
+	switch norm {
+	case "preinvocation", "userpromptsubmit", "pretooluse", "posttooluse":
+		return "working", false
+	case "postinvocation":
+		if fullyIdle != nil && *fullyIdle {
+			return "done", true
+		}
+		return "working", false
+	case "permissionrequest":
+		return "waiting", false
+	case "stop", "interrupt":
+		if fullyIdle != nil && !*fullyIdle {
+			return "working", false
+		}
+		return "done", true
+	case "sessionstart":
+		return "idle", true
+	case "error", "failed":
+		return "error", false
+	}
+	switch strings.ToLower(strings.TrimSpace(explicitState)) {
+	case "working", "waiting", "done", "error", "idle":
+		st := strings.ToLower(strings.TrimSpace(explicitState))
+		fi := st == "done" || st == "idle"
+		if fullyIdle != nil {
+			fi = *fullyIdle
+		}
+		return st, fi
+	default:
+		if fullyIdle != nil {
+			if !*fullyIdle {
+				return "working", false
+			}
+			return "idle", true
+		}
+		return "idle", false
+	}
+}
+
+func firstNonEmptyHookStr(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func firstNonNilBool(vals ...*bool) *bool {
+	for _, v := range vals {
+		if v != nil {
+			return v
+		}
+	}
+	return nil
 }
 
 // HandleRPC 解码并分派单条或批量 JSON-RPC 2.0 报文；纯 Notification 返回 (nil, false)

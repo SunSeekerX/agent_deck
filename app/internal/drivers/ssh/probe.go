@@ -13,24 +13,25 @@ import (
 
 // ConnectionTestResult 描述一次分阶段 SSH 连接测试诊断结果（不写入连接池，也不修改 known_hosts）
 type ConnectionTestResult struct {
-	HostID          string    `json:"hostId,omitempty"`
-	Endpoint        string    `json:"endpoint"`
-	OK              bool      `json:"ok"`
-	Stage           string    `json:"stage"` // params | auth_config | jump | tcp | hostkey | auth | ok
-	TotalMs         int64     `json:"totalMs"`
-	TCPMs           int64     `json:"tcpMs"`
-	SSHMs           int64     `json:"sshMs"`
-	SFTPMs          int64     `json:"sftpMs"`
-	ServerVersion   string    `json:"serverVersion,omitempty"`
-	HostKeyType     string    `json:"hostKeyType,omitempty"`
-	HostFingerprint string    `json:"hostFingerprint,omitempty"`
-	HostKeyStatus   string    `json:"hostKeyStatus,omitempty"` // matched | new | mismatch
-	JumpChain       []string  `json:"jumpChain,omitempty"`
-	SFTPOK          bool      `json:"sftpOk"`
-	SFTPError       string    `json:"sftpError,omitempty"`
-	Error           string    `json:"error,omitempty"`
-	Hint            string    `json:"hint,omitempty"`
-	TestedAt        time.Time `json:"testedAt"`
+	HostID              string    `json:"hostId,omitempty"`
+	Endpoint            string    `json:"endpoint"`
+	OK                  bool      `json:"ok"`
+	Stage               string    `json:"stage"` // params | auth_config | jump | tcp | hostkey | auth | ok
+	TotalMs             int64     `json:"totalMs"`
+	TCPMs               int64     `json:"tcpMs"`
+	SSHMs               int64     `json:"sshMs"`
+	SFTPMs              int64     `json:"sftpMs"`
+	ServerVersion       string    `json:"serverVersion,omitempty"`
+	HostKeyType         string    `json:"hostKeyType,omitempty"`
+	HostFingerprint     string    `json:"hostFingerprint,omitempty"`
+	HostKeyStatus       string    `json:"hostKeyStatus,omitempty"` // matched | new | mismatch
+	HostKeyMismatchAddr string    `json:"-"`                       // 实际失配的目标或跳板机，按已知指纹表的地址精确失效
+	JumpChain           []string  `json:"jumpChain,omitempty"`
+	SFTPOK              bool      `json:"sftpOk"`
+	SFTPError           string    `json:"sftpError,omitempty"`
+	Error               string    `json:"error,omitempty"`
+	Hint                string    `json:"hint,omitempty"`
+	TestedAt            time.Time `json:"testedAt"`
 }
 
 // ResetKnownHost 清除指定主机端口的 TOFU 指纹记录（用于远端重装系统后重新信任）
@@ -42,7 +43,35 @@ func (p *Pool) ResetKnownHost(host string, port int) error {
 		port = 22
 	}
 	addr := net.JoinHostPort(strings.TrimSpace(host), strconv.Itoa(port))
-	return p.store.DeleteKnownHost(addr)
+	if err := p.store.DeleteKnownHost(addr); err != nil {
+		return err
+	}
+	p.notifyKnownHostChanged(addr)
+	return nil
+}
+
+// ListKnownHosts 返回当前连接池关联存储中的全部已信任主机指纹记录
+func (p *Pool) ListKnownHosts() ([]KnownHostEntry, error) {
+	if p == nil || p.store == nil {
+		return nil, nil
+	}
+	return p.store.ListKnownHosts()
+}
+
+// DeleteKnownHostAddr 按完整 host:port 地址清除指定主机的已信任指纹记录
+func (p *Pool) DeleteKnownHostAddr(hostAddr string) error {
+	if p == nil || p.store == nil {
+		return nil
+	}
+	addr := strings.TrimSpace(hostAddr)
+	if addr == "" {
+		return nil
+	}
+	if err := p.store.DeleteKnownHost(addr); err != nil {
+		return err
+	}
+	p.notifyKnownHostChanged(addr)
+	return nil
 }
 
 // TestConnection 对任意 HostProfile（支持未保存表单草稿）执行端到端分阶段连接测试，并在结束后立即释放所有临时连接
@@ -74,7 +103,7 @@ func (p *Pool) TestConnection(ctx context.Context, profile HostProfile, checkSFT
 	}
 
 	// 阶段 1：校验并构建认证配置
-	cfg, closers, err := p.buildClientConfig(ctx, profile, addr, false, false, "", nil, nil)
+	cfg, closers, err := p.buildClientConfig(ctx, profile, addr, false, false, false, "", nil, nil, nil)
 	if err != nil {
 		res.Stage = "auth_config"
 		res.TotalMs = time.Since(started).Milliseconds()
@@ -105,9 +134,9 @@ func (p *Pool) TestConnection(ctx context.Context, profile HostProfile, checkSFT
 			if !confirmReq {
 				return nil
 			}
-			if confirmFn == nil {
+			if confirmFn == nil || !InteractiveAuthEnabled(ctx) {
 				hostKeyFailed = true
-				return i18n.NewError("t_err_ssh_hostkey_rejected", "Connection rejected: untrusted host fingerprint for {host}", i18n.Args{"host": addr}, nil)
+				return i18n.NewError("t_err_ssh_hostkey_rejected", "Connection rejected: untrusted host fingerprint for {host}", i18n.Args{"host": addr}, ErrHostKeyRejected)
 			}
 			approved, cerr := confirmFn(ctx, HostKeyConfirmRequest{
 				HostID:      profile.ID,
@@ -123,7 +152,7 @@ func (p *Pool) TestConnection(ctx context.Context, profile HostProfile, checkSFT
 			}
 			if !approved {
 				hostKeyFailed = true
-				return i18n.NewError("t_err_ssh_hostkey_rejected", "Connection rejected: untrusted host fingerprint for {host}", i18n.Args{"host": addr}, nil)
+				return i18n.NewError("t_err_ssh_hostkey_rejected", "Connection rejected: untrusted host fingerprint for {host}", i18n.Args{"host": addr}, ErrHostKeyRejected)
 			}
 			return nil
 		}
@@ -142,6 +171,7 @@ func (p *Pool) TestConnection(ctx context.Context, profile HostProfile, checkSFT
 		}
 		if existing.Fingerprint != fp {
 			res.HostKeyStatus = "mismatch"
+			res.HostKeyMismatchAddr = addr
 			hostKeyMismatch = true
 			hostKeyFailed = true
 			return i18n.NewError("t_err_ssh_hostkey_mismatch", "Host key fingerprint mismatch (local: {local}, remote: {remote})", i18n.Args{"local": existing.Fingerprint, "remote": fp}, nil)
@@ -177,13 +207,15 @@ func (p *Pool) TestConnection(ctx context.Context, profile HostProfile, checkSFT
 			return res
 		}
 		res.JumpChain = append(res.JumpChain, jumpProfile.Name)
-		visited := map[string]bool{}
-		if profile.ID != "" {
-			visited[profile.ID] = true
+		visited := map[string]bool{
+			firstNonEmptyStr(profile.ID, "__probe_target__"): true,
 		}
-		jumpClient, prevJumps, jumpClosers, _, derr := p.dialChain(ctx, jumpProfile, visited, folders)
+		jumpClient, prevJumps, jumpClosers, _, derr := p.dialChain(withReadOnlyHostKey(ctx), jumpProfile, visited, folders)
 		if derr != nil {
 			res.Stage = "jump"
+			if hk, ok := AsHostKeyChangedError(derr); ok {
+				res.HostKeyMismatchAddr = hk.HostAddr
+			}
 			res.TCPMs = time.Since(tcpStart).Milliseconds()
 			res.TotalMs = time.Since(started).Milliseconds()
 			res.Error = i18n.FormatError(i18n.NewError("t_err_ssh_jump_connect_failed", "Failed to connect to jump host {name}", i18n.Args{"name": jumpProfile.Name}, derr))
